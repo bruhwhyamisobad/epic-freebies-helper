@@ -9,6 +9,7 @@ on:
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  SESSION_STATE_BRANCH: epic-session-state
 
 # Avoid overlapping scheduled and manual runs against the same Epic account.
 concurrency:
@@ -18,9 +19,6 @@ concurrency:
 # The claim job only reads repository state; only the isolated save job can write it.
 permissions:
   contents: read
-
-env:
-  SESSION_STATE_BRANCH: epic-session-state
 
 jobs:
   epic-gamer:
