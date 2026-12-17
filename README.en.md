@@ -102,6 +102,14 @@ If the Epic account uses authenticator-app 2FA, also configure:
 
 The workflow generates the current six-digit TOTP on the MFA page. Email codes, SMS codes, and Passkeys are not supported. Do not enter the currently displayed six-digit code as the Secret.
 
+To preserve the authenticated browser session between GitHub Actions runs, the repository must be **private** and you must also add this Secret:
+
+| Secret | Description |
+| --- | --- |
+| `EPIC_SESSION_ENCRYPTION_KEY` | A separately generated 256-bit encryption key (64 hexadecimal characters) |
+
+Generate a key locally with `python -c "import secrets; print(secrets.token_hex(32))"` and paste the output into the Secret. Keep it stable and do not reuse your Epic password or an API key. The workflow encrypts browser profiles before saving them to the dedicated `epic-session-state` branch. The first run creates the saved session; later runs restore it before launching the browser. If Epic expires or rejects a session, the helper can sign in again using the configured credentials. Changing or losing the encryption key makes the previously saved session unreadable.
+
 To receive Telegram claim summaries, optionally configure these Secrets:
 
 | Setting | Example value |
