@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import asyncio
+from contextlib import suppress
 
 from hcaptcha_challenger.agent import AgentV
 from hcaptcha_challenger.models import ChallengeSignal
@@ -22,3 +23,12 @@ async def wait_for_challenge_signal(
 
     logger.info("hCaptcha challenge result | context={} | signal={}", context, signal.value)
     return signal
+
+
+def detach_agent_listener(page, agent) -> None:
+    """Remove the response listener registered by an AgentV instance."""
+    handler = getattr(agent, "_task_handler", None)
+    if handler is None:
+        return
+    with suppress(Exception):
+        page.remove_listener("response", handler)
