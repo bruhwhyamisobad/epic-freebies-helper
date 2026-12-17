@@ -29,7 +29,7 @@ def create_profile(root: Path, name: str = "player@example.com.camoufox") -> Pat
 def test_parse_encryption_key_requires_256_bit_hex():
     assert parse_encryption_key(KEY) == bytes.fromhex(KEY)
 
-    for invalid in (None, "", "short", "g" * 64, "a" * 63):
+    for invalid in (None, "", "short", "g" * 64, "a" * 63, ("a " * 32)) :
         with pytest.raises(SessionStateError):
             parse_encryption_key(invalid)
 
