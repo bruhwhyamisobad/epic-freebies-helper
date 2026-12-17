@@ -12,6 +12,7 @@ from playwright.async_api import BrowserContext, Route, ViewportSize, async_play
 from requests import HTTPError, RequestException
 
 from extensions.playwright_runtime import install_playwright_frame_guard
+from services.browser_fingerprint import profile_fingerprint
 from settings import RECORD_DIR, settings
 
 _VIEWPORT = ViewportSize(width=1920, height=1080)
@@ -93,9 +94,11 @@ def _camoufox_launch_options(headless: bool | str, proxy: dict[str, str] | None)
     if proxy is None:
         firefox_user_prefs["network.proxy.type"] = 0
 
+    user_data_dir = settings.user_data_dir_for("camoufox")
     options = {
         "persistent_context": True,
-        "user_data_dir": settings.user_data_dir_for("camoufox"),
+        "user_data_dir": user_data_dir,
+        **profile_fingerprint(user_data_dir),
         "screen": screen,
         "record_video_dir": RECORD_DIR,
         "record_video_size": _VIEWPORT,
