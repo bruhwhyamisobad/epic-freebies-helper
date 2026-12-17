@@ -266,7 +266,9 @@ def _clean_slug(value: Any) -> str | None:
     if not isinstance(value, str):
         return None
     slug = value.strip().strip("/").removesuffix("/home")
-    return slug if slug and _SLUG_RE.fullmatch(slug) else None
+    if not slug or any(segment in {".", ".."} for segment in slug.split("/")):
+        return None
+    return slug if _SLUG_RE.fullmatch(slug) else None
 
 
 def _first_page_slug(mappings: Any) -> str | None:
