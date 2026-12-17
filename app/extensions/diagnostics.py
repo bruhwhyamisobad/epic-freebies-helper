@@ -7,7 +7,7 @@ from utils import redact_sensitive_text
 
 
 _SECRET_URL_PARAM = re.compile(
-    r"""([?&#;][\w.-]*(?:token|session|code|key|ticket|auth|sid|state|signature|nonce|email)[\w.-]*=)[^&#"'\\s<>]*""",
+    r"""([?&#;][\w.-]*(?:token|session|code|key|ticket|auth|sid|state|signature|nonce|email)[\w.-]*=)[^&#"'\s<>]*""",
     re.IGNORECASE,
 )
 _EMAIL = re.compile(r"[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
@@ -16,7 +16,7 @@ _DROP_BLOCKS = re.compile(
 )
 _OPEN_BLOCK = re.compile(r"<(script|style|noscript)\b[^>]*>", re.IGNORECASE)
 _TAG = re.compile(r"<[a-zA-Z][^<>]*>")
-_ATTR = re.compile(r"""\\s([^\\s=/>"']+)\\s*=\\s*("[^"]*"|'[^']*'|[^\\s"'>]+)""")
+_ATTR = re.compile(r"""\s([^\s=/>"']+)\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)""")
 _SECRET_ATTR_NAME = re.compile(r"token|secret|session|nonce|csrf|auth|password|key", re.I)
 
 
