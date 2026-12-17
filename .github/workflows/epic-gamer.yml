@@ -31,8 +31,8 @@ jobs:
     # variables -> Actions -> Variables). Defaults to 60 minutes.
     timeout-minutes: ${{ fromJSON(vars.JOB_TIMEOUT_MINUTES || '60') }}
 
-    # 默认不在主仓库自身执行定时任务；Fork 后的仓库会正常运行。
-    if: github.repository != 'Ronchy2000/epic-freebies-helper' && github.event.repository.private == true
+    # Run only from a private fork; public repositories must not persist browser sessions.
+    if: ${{ github.repository != 'Ronchy2000/epic-freebies-helper' && github.event.repository.private == true }}
     outputs:
       session-ready: ${{ steps.upload-session.outcome == 'success' }}
 
