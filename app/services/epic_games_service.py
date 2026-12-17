@@ -147,7 +147,11 @@ def classify_purchase_cta(text: str | None) -> str:
     if not normalized:
         return "unknown"
 
-    if any(marker in normalized for marker in STRICT_OWNED_BUTTON_MARKERS):
+    if any(
+        marker in normalized
+        for marker in STRICT_OWNED_BUTTON_MARKERS
+        if marker != "OWN THIS GAME"
+    ):
         return "owned"
     if normalized == "ADD TO CART":
         return "add_to_cart"
@@ -2661,7 +2665,6 @@ class EpicGames:
             btn_text, _container_text, disabled, aria_disabled = (
                 await self._log_purchase_button_context(page, purchase_btn, url)
             )
-            btn_text_upper = btn_text.upper()
 
             logger.debug(f"👉 Found Button: '{btn_text}'")
 
