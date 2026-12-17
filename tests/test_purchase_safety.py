@@ -163,3 +163,10 @@ def test_add_to_cart_flow_never_clicks_paid_or_unknown_ctas(
     assert has_cart is False
     assert instant_claimed == 0
     assert failed_urls == expected_failed_urls
+
+
+
+@pytest.mark.parametrize("message", ["", "TRY AGAIN"])
+def test_checkout_error_detector_ignores_empty_payment_error_templates(message):
+    frame = _Frame(payment=True, payment_text=message, body="Checkout is ready")
+    assert asyncio.run(EpicGames._checkout_error_reason(_Page(frame))) is None
