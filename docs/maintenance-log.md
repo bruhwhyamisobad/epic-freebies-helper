@@ -1637,3 +1637,38 @@
   - checkout 异常恢复将截图和二次页面操作改为 best-effort；浏览器断开时返回当前游戏失败，不再中断后续处理。同时继续传播 Epic 速率限制和不安全 checkout 异常，保留原有零金额与购物车保护。
   - APScheduler 启用时，即时首次领取失败只记录错误并继续启动计划任务；禁用 scheduler 的 one-shot 运行仍抛出异常，GitHub Actions 不会把失败任务报告成成功。
   - 根据仓库规则，本次未执行测试；PR 自动检查将负责运行项目已有的测试和 lint 工作流。
+
+
+### 2026-12-16 优化 LLM 连接复用、上传缓存与运行产物保留
+
+- 现象：
+  - 自定义 Gemini relay 地址会被无条件追加 /gemini，可能破坏不使用该路径的兼容网关。
+  - Gemini 和 GLM 上传缓存只增不减，长时间运行的 APScheduler 进程会持续保留已上传图像字节。
+  - GLM 每次模型请求都创建并关闭一个新的 HTTPX 客户端，无法复用 TCP/TLS keep-alive 连接。
+  - Docker 持久化卷中的旧录像、调试截图和 hCaptcha 缓存没有保留期限，可能长期累积。
+- 根因判断：
+  - Gemini URL 规则没有区分 AiHubMix 与其他自定义 relay。
+  - 两种 LLM 文件上传适配器没有限制进程内缓存大小。
+  - GLM 请求把客户端生命周期绑定在单次 generate_content 调用中。
+  - 运行时目录缺少基于文件修改时间的清理逻辑和可配置保留天数。
+- 改动文件：
+  - app/extensions/llm_adapter.py
+  - app/extensions/http_client.py
+  - app/extensions/cleanup.py
+  - app/settings.py
+  - app/deploy.py
+  - .env.example
+  - tests/test_glm_adapter.py
+  - tests/test_http_client.py
+  - tests/test_cleanup.py
+  - tests/test_settings_config.py
+  - tests/test_deploy_scheduler.py
+  - .github/workflows/python-tests.yml
+  - docs/maintenance-log.md
+- 处理结果：
+  - Gemini 仅对 AiHubMix 自动补充 /gemini；其他自定义 API 根地址保持原样，并保留已有 /v1 归一化行为。
+  - Gemini 与 GLM 上传缓存统一限制为 64 项，超出时按 FIFO 删除最早的字节缓存。
+  - GLM 复用进程级 HTTPX AsyncClient，连接池上限为 30 条连接、最多保留 10 条 keep-alive 连接；每次请求仍使用原有 GLM_REQUEST_TIMEOUT_SECONDS。单次运行结束或 APScheduler 关闭时释放客户端。
+  - 新增 RECORD_RETENTION_DAYS 和 RUNTIME_RETENTION_DAYS，默认均为 30 天，设为 0 可禁用对应清理。只清理录像、运行时调试文件、截图和 hCaptcha 缓存，不触碰浏览器用户配置目录、日志或加密会话归档；符号链接不会被跟随或删除。
+  - 补充 URL 归一化、缓存淘汰、HTTP 客户端生命周期、保留策略和配置默认值的回归测试，并将相关模块加入 PR 的 Ruff 检查。
+  - 按仓库 AGENTS.md 要求，本次未手动执行测试；交由 PR 自动工作流执行完整验证。

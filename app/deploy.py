@@ -31,6 +31,8 @@ from services.epic_authorization_service import EpicAuthorization
 from services.browser_context import open_browser_context, resolve_headless_mode
 from services.epic_collection_summary_service import collect_epic_games_with_summary
 from services.epic_games_service import EpicAgent, EpicFreeGameRateLimitError
+from extensions.cleanup import prune_old_files
+from extensions.http_client import close_async_client
 from services.telegram_notification_service import (
     failure_summary_from_exception,
     send_collection_summary_to_telegram,
@@ -40,8 +42,14 @@ from services.wxpush_notification_service import (
     send_collection_summary_to_wxpush,
     wxpush_notifications_enabled,
 )
-from settings import LOG_DIR
-from settings import settings
+from settings import (
+    HCAPTCHA_DIR,
+    LOG_DIR,
+    RECORD_DIR,
+    RUNTIME_DIR,
+    SCREENSHOTS_DIR,
+    settings,
+)
 from utils import init_log
 
 # Initialize logging configuration for runtime, error, and serialization logs
@@ -69,6 +77,19 @@ def _is_free_game_rate_limit_error(err: Exception) -> bool:
     return False
 
 
+def _prune_old_artifacts() -> None:
+    """Trim old recordings, screenshots, runtime captures, and hCaptcha caches."""
+    targets = (
+        (RECORD_DIR, settings.RECORD_RETENTION_DAYS),
+        (RUNTIME_DIR, settings.RUNTIME_RETENTION_DAYS),
+        (SCREENSHOTS_DIR, settings.RUNTIME_RETENTION_DAYS),
+        (HCAPTCHA_DIR, settings.RUNTIME_RETENTION_DAYS),
+    )
+    for directory, retention_days in targets:
+        with suppress(Exception):
+            prune_old_files(directory, retention_days)
+
+
 @logger.catch(reraise=True)
 async def execute_browser_tasks(headless: bool | str = True, *, collect_summary: bool = False):
     """
@@ -81,6 +102,7 @@ async def execute_browser_tasks(headless: bool | str = True, *, collect_summary:
         headless: Whether to run browser in headless mode
     """
     logger.info("[Step 1/3] Launching browser context...")
+    _prune_old_artifacts()
 
     # Configure browser with anti-detection features; video recording is opt-in
     async with open_browser_context(headless=headless) as browser:
@@ -338,6 +360,8 @@ async def deploy():
         await _run_accounts(headless=headless)
     except Exception as err:
         if not settings.ENABLE_APSCHEDULER:
+            with suppress(Exception):
+                await close_async_client()
             raise
         logger.error(
             "Initial collection failed; APScheduler will retry at the next scheduled run | err={!r}",
@@ -347,6 +371,8 @@ async def deploy():
     # Skip scheduler setup if disabled in configuration
     if not settings.ENABLE_APSCHEDULER:
         logger.debug("Scheduler is disabled, deployment completed")
+        with suppress(Exception):
+            await close_async_client()
         return
 
     # Initialize and configure async scheduler
@@ -387,27 +413,31 @@ async def deploy():
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
-    # Start scheduler and log status information
-    scheduler.start()
-    logger.debug("Epic Games scheduler started successfully")
-    logger.debug(f"Current time: {datetime.now(TIMEZONE).strftime('%Y-%m-%d %H:%M:%S %Z')}")
-
-    # Log next execution times for all scheduled jobs
-    for j in scheduler.get_jobs():
-        if next_run := j.next_run_time:
-            logger.debug(
-                f"Next execution scheduled: {next_run.strftime('%Y-%m-%d %H:%M:%S %Z')} (job_id: {j.id})"
-            )
-
-    # Keep scheduler running until shutdown signal received
-    logger.debug("Scheduler is running, send SIGINT or SIGTERM to stop gracefully")
+    # Keep the shared HTTP client alive during scheduled runs and close it
+    # after the scheduler exits or startup fails.
     try:
-        await shutdown_event.wait()
-    except (KeyboardInterrupt, SystemExit):
-        pass
+        scheduler.start()
+        logger.debug("Epic Games scheduler started successfully")
+        logger.debug(f"Current time: {datetime.now(TIMEZONE).strftime('%Y-%m-%d %H:%M:%S %Z')}")
+
+        # Log next execution times for all scheduled jobs
+        for j in scheduler.get_jobs():
+            if next_run := j.next_run_time:
+                logger.debug(
+                    f"Next execution scheduled: {next_run.strftime('%Y-%m-%d %H:%M:%S %Z')} (job_id: {j.id})"
+                )
+
+        logger.debug("Scheduler is running, send SIGINT or SIGTERM to stop gracefully")
+        try:
+            await shutdown_event.wait()
+        except (KeyboardInterrupt, SystemExit):
+            pass
     finally:
-        scheduler.shutdown(wait=True)
-        logger.success("Scheduler stopped gracefully")
+        with suppress(Exception):
+            scheduler.shutdown(wait=True)
+        with suppress(Exception):
+            await close_async_client()
+    logger.success("Scheduler stopped gracefully")
 
 
 if __name__ == '__main__':

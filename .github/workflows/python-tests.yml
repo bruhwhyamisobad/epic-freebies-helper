@@ -61,6 +61,10 @@ jobs:
           app/services/epic_authorization_service.py
           app/services/epic_totp_service.py
           app/services/session_persistence.py
+          app/extensions/cleanup.py
+          app/extensions/http_client.py
+          app/extensions/llm_adapter.py
+          app/settings.py
           app/utils.py
           tests/test_accounts.py
           tests/test_deployment_config.py
@@ -68,6 +72,11 @@ jobs:
           tests/test_login_visibility.py
           tests/test_log_redaction.py
           tests/test_session_persistence.py
+          tests/test_cleanup.py
+          tests/test_deploy_scheduler.py
+          tests/test_glm_adapter.py
+          tests/test_http_client.py
+          tests/test_settings_config.py
 
       - name: Run test suite
         run: uv run --locked pytest -q

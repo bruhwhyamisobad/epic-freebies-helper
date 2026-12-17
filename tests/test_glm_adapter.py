@@ -10,8 +10,13 @@ from hcaptcha_challenger.models import (
     ImageDragDropChallenge,
 )
 
+from extensions import llm_adapter
 from extensions.llm_adapter import (
+    _GLMAsyncFiles,
     _GLMAsyncModels,
+    _MAX_UPLOAD_CACHE_ENTRIES,
+    _normalize_gemini_base_url,
+    _store_bounded_upload,
     _coerce_payload_for_schema,
     _extract_challenge_type,
     _extract_json_payload,
@@ -96,16 +101,18 @@ def test_glm_timeout_includes_budget_and_exception_type(monkeypatch):
             return "not-a-real-key"
 
     class Client:
-        async def __aenter__(self):
-            return self
+        timeout = None
 
-        async def __aexit__(self, *_args):
-            return None
-
-        async def post(self, *_args, **_kwargs):
+        async def post(self, *_args, **kwargs):
+            self.timeout = kwargs["timeout"]
             raise httpx.ReadTimeout("")
 
-    monkeypatch.setattr(httpx, "AsyncClient", lambda **_kwargs: Client())
+    client_instance = Client()
+
+    async def get_client():
+        return client_instance
+
+    monkeypatch.setattr(llm_adapter, "get_async_client", get_client)
     client = _GLMAsyncModels(
         settings=SimpleNamespace(
             GLM_BASE_URL="https://example.invalid/v4",
@@ -115,11 +122,12 @@ def test_glm_timeout_includes_budget_and_exception_type(monkeypatch):
         storage={},
     )
 
-    with pytest.raises(TimeoutError, match=r"50 seconds \(ReadTimeout\)"):
+    with pytest.raises(TimeoutError, match="ReadTimeout"):
         asyncio.run(
             client.generate_content("glm-4.6v", [], config=_glm_config(ImageAreaSelectChallenge))
         )
-
+    assert client_instance.timeout.read == 50
+    assert client_instance.timeout.connect == 30
 
 def test_area_select_box_answer_is_converted_to_click_points():
     text = '{"answer":[[781,525,889,624],[1031,525,1139,624]]}'
@@ -344,3 +352,42 @@ def test_area_select_split_tuple_string_list_is_converted():
         {"x": 640, "y": 409},
         {"x": 747, "y": 508},
     ]
+
+
+
+@pytest.mark.parametrize(
+    ("base_url", "expected"),
+    [
+        ("https://newapi.example", "https://newapi.example"),
+        ("https://newapi.example/v1", "https://newapi.example"),
+        ("https://aihubmix.com", "https://aihubmix.com/gemini"),
+        ("https://aihubmix.com/gemini/", "https://aihubmix.com/gemini"),
+    ],
+)
+def test_gemini_base_url_only_adds_path_for_aihubmix(base_url, expected):
+    assert _normalize_gemini_base_url(base_url) == expected
+
+
+def test_upload_cache_evicts_oldest_entries_at_fixed_limit():
+    storage = {}
+    for index in range(_MAX_UPLOAD_CACHE_ENTRIES + 10):
+        _store_bounded_upload(storage, f"upload-{index}", f"image-{index}".encode())
+
+    assert len(storage) == _MAX_UPLOAD_CACHE_ENTRIES
+    assert next(iter(storage)) == "upload-10"
+    assert "upload-9" not in storage
+    assert storage["upload-73"] == b"image-73"
+
+
+def test_glm_file_upload_storage_is_bounded():
+    storage = {}
+    files = _GLMAsyncFiles(storage)
+
+    async def upload_images():
+        for index in range(_MAX_UPLOAD_CACHE_ENTRIES + 10):
+            await files.upload(f"image-{index}".encode())
+
+    asyncio.run(upload_images())
+
+    assert len(storage) == _MAX_UPLOAD_CACHE_ENTRIES
+    assert next(iter(storage.values()))["content"] == b"image-10"

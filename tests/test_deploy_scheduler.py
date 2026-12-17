@@ -57,6 +57,11 @@ def setup_deploy_test(monkeypatch, enabled):
     monkeypatch.setattr(deploy_module, "AsyncIOScheduler", lambda: scheduler)
     monkeypatch.setattr(deploy_module.asyncio, "Event", ImmediateShutdownEvent)
     monkeypatch.setattr(deploy_module.signal, "signal", lambda *args: None)
+
+    async def close_client():
+        return None
+
+    monkeypatch.setattr(deploy_module, "close_async_client", close_client)
     return scheduler
 
 

@@ -118,6 +118,16 @@ class EpicSettings(AgentConfig):
 
     ENABLE_APSCHEDULER: bool = Field(default=True)
     TASK_TIMEOUT_SECONDS: int = Field(default=900)
+    RECORD_RETENTION_DAYS: int = Field(
+        default=30,
+        ge=0,
+        description="Prune browser recordings older than N days; 0 keeps them forever.",
+    )
+    RUNTIME_RETENTION_DAYS: int = Field(
+        default=30,
+        ge=0,
+        description="Prune runtime screenshots and hCaptcha cache files older than N days; 0 keeps them forever.",
+    )
     AUTH_MAX_ATTEMPTS: int = Field(default=5, ge=3, le=8)
 
     @field_validator("GEMINI_API_KEY", mode="before")

@@ -75,3 +75,24 @@ def test_gemini_provider_defaults_to_current_ga_multimodal_model(monkeypatch):
     assert cfg.IMAGE_CLASSIFIER_MODEL == "gemini-3.8-flash"
     assert cfg.SPATIAL_POINT_REASONER_MODEL == "gemini-3.8-flash"
     assert cfg.SPATIAL_PATH_REASONER_MODEL == "gemini-3.8-flash"
+
+
+
+def test_artifact_retention_defaults_to_thirty_days(monkeypatch):
+    monkeypatch.delenv("RECORD_RETENTION_DAYS", raising=False)
+    monkeypatch.delenv("RUNTIME_RETENTION_DAYS", raising=False)
+
+    cfg = EpicSettings(_env_file=None)
+
+    assert cfg.RECORD_RETENTION_DAYS == 30
+    assert cfg.RUNTIME_RETENTION_DAYS == 30
+
+
+def test_artifact_retention_can_be_disabled(monkeypatch):
+    monkeypatch.setenv("RECORD_RETENTION_DAYS", "0")
+    monkeypatch.setenv("RUNTIME_RETENTION_DAYS", "0")
+
+    cfg = EpicSettings(_env_file=None)
+
+    assert cfg.RECORD_RETENTION_DAYS == 0
+    assert cfg.RUNTIME_RETENTION_DAYS == 0
