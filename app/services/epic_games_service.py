@@ -1776,7 +1776,9 @@ class EpicGames:
                 payment_error = frame.locator(SEL_PAYMENT_ERROR).first
                 if await payment_error.is_visible():
                     message = " ".join((await payment_error.inner_text(timeout=1000)).split())
-                    return message or "Epic displayed a payment error"
+                    message = message.replace("TRY AGAIN", "").strip()
+                    if message:
+                        return message
 
             with suppress(Exception):
                 body_text = await frame.locator("body").inner_text(timeout=500)
