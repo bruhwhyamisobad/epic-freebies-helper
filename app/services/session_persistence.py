@@ -49,12 +49,15 @@ def parse_encryption_key(value: str | None) -> bytes:
         raise SessionStateError("EPIC_SESSION_ENCRYPTION_KEY is not configured")
 
     value = value.strip()
-    if len(value) != 64:
+    if len(value) != 64 or any(char not in "0123456789abcdefABCDEF" for char in value):
         raise SessionStateError(
             "EPIC_SESSION_ENCRYPTION_KEY must contain exactly 64 hexadecimal characters"
         )
     try:
-        return bytes.fromhex(value)
+        key = bytes.fromhex(value)
+        if len(key) != 32:
+            raise ValueError("invalid AES-256 key length")
+        return key
     except ValueError as err:
         raise SessionStateError(
             "EPIC_SESSION_ENCRYPTION_KEY must contain exactly 64 hexadecimal characters"
@@ -241,6 +244,8 @@ def _extract_archive(archive_path: Path, destination: Path) -> None:
     destination = Path(destination)
     if destination.is_symlink():
         raise SessionStateError("Browser profile destination must not be a symbolic link")
+    if destination.exists() and not destination.is_dir():
+        raise SessionStateError("Browser profile destination must be a directory")
     destination.parent.mkdir(parents=True, exist_ok=True)
 
     # Extract to a sibling directory so the final directory swap stays on one filesystem.
