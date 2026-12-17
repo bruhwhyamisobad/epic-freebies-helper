@@ -78,9 +78,9 @@ def test_camoufox_launch_options_use_profile_persistent_fingerprint(monkeypatch,
         lambda **kwargs: kwargs,
     )
     monkeypatch.setattr(
-        browser_context.settings,
+        type(browser_context.settings),
         "user_data_dir_for",
-        lambda backend: tmp_path if backend == "camoufox" else None,
+        lambda _self, backend: tmp_path if backend == "camoufox" else None,
     )
     seen = []
 
