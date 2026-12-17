@@ -15,6 +15,13 @@ concurrency:
   group: epic-freebies-${{ github.repository }}
   cancel-in-progress: false
 
+# The claim job only reads repository state; only the isolated save job can write it.
+permissions:
+  contents: read
+
+env:
+  SESSION_STATE_BRANCH: epic-session-state
+
 jobs:
   epic-gamer:
     # Pin Ubuntu 24.04 because ubuntu-latest migrated to 26.04, which Playwright 1.53
@@ -27,11 +34,18 @@ jobs:
     timeout-minutes: ${{ fromJSON(vars.JOB_TIMEOUT_MINUTES || '60') }}
 
     # 默认不在主仓库自身执行定时任务；Fork 后的仓库会正常运行。
-    if: github.repository != 'Ronchy2000/epic-freebies-helper'
+    if: github.repository != 'Ronchy2000/epic-freebies-helper' && github.event.repository.private == true
+    outputs:
+      session-ready: ${{ steps.upload-session.outcome == 'success' }}
+
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Install uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
@@ -64,6 +78,51 @@ jobs:
 
       - name: Install Playwright Firefox fallback
         run: uv run playwright install firefox
+
+      - name: Restore encrypted browser session
+        id: restore-session
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EPIC_SESSION_ENCRYPTION_KEY: ${{ secrets.EPIC_SESSION_ENCRYPTION_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$EPIC_SESSION_ENCRYPTION_KEY" ]; then
+            echo "::warning::EPIC_SESSION_ENCRYPTION_KEY is not configured; this run will use a fresh browser profile."
+            exit 0
+          fi
+
+          work="$RUNNER_TEMP/epic-session-restore"
+          mkdir -p "$work"
+          git init -q "$work/repo"
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          repo_url="https://github.com/$GITHUB_REPOSITORY.git"
+
+          if GIT_CONFIG_COUNT=1 \
+             GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+             GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+             git -C "$work/repo" fetch -q --depth 1 "$repo_url" "refs/heads/$SESSION_STATE_BRANCH"; then
+            if git -C "$work/repo" cat-file -e FETCH_HEAD:session-state.enc 2>/dev/null; then
+              git -C "$work/repo" show FETCH_HEAD:session-state.enc > "$work/session-state.enc"
+              set +e
+              PYTHONPATH=app uv run --locked python app/services/session_persistence.py restore \
+                --input "$work/session-state.enc" \
+                --destination app/volumes/user_data
+              restore_status=$?
+              set -e
+              if [ "$restore_status" -eq 0 ]; then
+                echo "Saved Epic browser profiles restored."
+              else
+                echo "::warning::Saved browser session could not be restored; this run will sign in again."
+              fi
+            else
+              echo "No saved browser session exists yet; this is the first persistent run."
+            fi
+          else
+            echo "No readable session-state branch was found; this run will sign in again."
+          fi
+
+          unset auth GH_TOKEN
+          rm -rf "$work"
 
       - name: Run Epic Awesome Gamer
         env:
@@ -235,3 +294,95 @@ jobs:
           name: epic-screenshots-${{ github.run_id }}
           path: app/volumes/screenshots/
           retention-days: 7
+
+      - name: Pack encrypted browser session
+        id: pack-session
+        if: always() && !cancelled()
+        continue-on-error: true
+        env:
+          EPIC_SESSION_ENCRYPTION_KEY: ${{ secrets.EPIC_SESSION_ENCRYPTION_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$EPIC_SESSION_ENCRYPTION_KEY" ]; then
+            echo "::warning::EPIC_SESSION_ENCRYPTION_KEY is not configured; browser sessions will not be persisted."
+            exit 0
+          fi
+
+          output="$RUNNER_TEMP/epic-session-state/session-state.enc"
+          mkdir -p "$(dirname "$output")"
+          PYTHONPATH=app uv run --locked python app/services/session_persistence.py pack \
+            --source app/volumes/user_data \
+            --output "$output"
+
+          if [ -s "$output" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+            echo "Encrypted browser session prepared for isolated persistence."
+          else
+            echo "::warning::No browser profile data was available to persist."
+          fi
+
+      - name: Upload encrypted browser session
+        id: upload-session
+        if: always() && !cancelled() && steps.pack-session.outputs.ready == 'true'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: epic-session-state-${{ github.run_id }}
+          path: ${{ runner.temp }}/epic-session-state/session-state.enc
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  save-session:
+    name: Persist encrypted browser session
+    needs: epic-gamer
+    if: ${{ !cancelled() && needs.epic-gamer.outputs.session-ready == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download encrypted browser session
+        uses: actions/download-artifact@v8
+        with:
+          name: epic-session-state-${{ github.run_id }}
+          path: ${{ runner.temp }}/epic-session-state
+
+      # This job does not check out or execute the claimer code. It only stores
+      # the encrypted artifact, so repository write access is isolated here.
+      - name: Update the session-state branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          state_file="$RUNNER_TEMP/epic-session-state/session-state.enc"
+          test -s "$state_file"
+
+          repo="$RUNNER_TEMP/epic-session-state-repo"
+          rm -rf "$repo"
+          git init -q -b "$SESSION_STATE_BRANCH" "$repo"
+          cp "$state_file" "$repo/session-state.enc"
+          git -C "$repo" add session-state.enc
+          git -C "$repo" -c user.name="github-actions[bot]" \
+            -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -q -m "Persist encrypted Epic browser session"
+
+          auth="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          repo_url="https://github.com/$GITHUB_REPOSITORY.git"
+          for attempt in 1 2 3; do
+            if GIT_CONFIG_COUNT=1 \
+               GIT_CONFIG_KEY_0="http.https://github.com/.extraheader" \
+               GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+               git -C "$repo" push -q --force "$repo_url" \
+                 "HEAD:refs/heads/$SESSION_STATE_BRANCH"; then
+              echo "Encrypted browser session saved to $SESSION_STATE_BRANCH."
+              exit 0
+            fi
+            echo "Session-state push attempt $attempt failed."
+            sleep $((attempt * 5))
+          done
+
+          echo "::error::Could not save the encrypted browser session."
+          exit 1
+
