@@ -8,6 +8,7 @@ dependencies = [
     "httpx>=0.28.1",
     "pyotp>=2.9.0",
     "browserforge>=1.2.4",
+    "cryptography>=46.0.7",
 ]
 requires-python = ">=3.12,<=3.13"
 authors = [
