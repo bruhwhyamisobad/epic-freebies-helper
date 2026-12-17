@@ -172,6 +172,11 @@ def _create_archive(source_dir: Path, archive_path: Path) -> bool:
                 filter=_archive_filter,
             )
 
+    with tarfile.open(archive_path, mode="r:gz") as archive:
+        has_profile_files = any(member.isfile() for member in archive)
+    if not has_profile_files:
+        archive_path.unlink(missing_ok=True)
+        return False
     return archive_path.is_file() and archive_path.stat().st_size > 0
 
 
@@ -180,6 +185,7 @@ def pack_profiles(source_dir: Path, output_file: Path, key: bytes) -> bool:
     source_dir = Path(source_dir)
     output_file = Path(output_file)
     output_file.parent.mkdir(parents=True, exist_ok=True)
+    output_file.unlink(missing_ok=True)
 
     with tempfile.TemporaryDirectory(prefix="epic-session-pack-") as work_dir:
         archive_path = Path(work_dir) / "session.tar.gz"
