@@ -20,7 +20,7 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import expect, Page, Response
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from extensions.hcaptcha_runtime import wait_for_challenge_signal
+from extensions.hcaptcha_runtime import detach_agent_listener, wait_for_challenge_signal
 from services.epic_totp_service import redact_totp_inputs, submit_totp_challenge, totp_login_enabled
 from settings import SCREENSHOTS_DIR, settings
 
@@ -878,6 +878,8 @@ class EpicAuthorization:
                 logger.error(str(err))
                 raise
             return None
+        finally:
+            detach_agent_listener(self.page, agent)
 
     async def invoke(self) -> bool:
         self.page.on("response", self._on_response_anything)
