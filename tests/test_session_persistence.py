@@ -86,7 +86,7 @@ def test_no_profile_directories_produces_no_state(tmp_path):
 
 def test_wrong_key_does_not_replace_existing_profile(tmp_path):
     source = tmp_path / "user_data"
-    profile = create_profile(source, "existing-profile")
+    create_profile(source, "existing-profile")
     output = tmp_path / "state.enc"
     assert pack_profiles(source, output, parse_encryption_key(KEY))
 
