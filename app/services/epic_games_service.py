@@ -1248,7 +1248,6 @@ class EpicGames:
             )
 
     @staticmethod
-    @staticmethod
     async def _goto_product_page(page: Page, url: str, title: str, attempts: int = 3) -> bool:
         candidates = [url]
         alternate = alternate_product_url(url)
