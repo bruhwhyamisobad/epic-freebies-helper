@@ -2234,7 +2234,11 @@ class EpicGames:
 
             if state == "security":
                 if not await self._resolve_checkout_security_check(
-                    page, agent, url, max_wait_ms=remaining_ms(600000), order_submitted=order_submitted
+                    page,
+                    agent,
+                    url,
+                    max_wait_ms=remaining_ms(600000),
+                    order_submitted=order_submitted,
                 ):
                     return await finalize_unconfirmed()
                 state = "checkout"
@@ -2262,7 +2266,11 @@ class EpicGames:
                         return True
                     if state == "security":
                         if not await self._resolve_checkout_security_check(
-                            page, agent, url, max_wait_ms=remaining_ms(600000), order_submitted=order_submitted
+                            page,
+                    agent,
+                    url,
+                    max_wait_ms=remaining_ms(600000),
+                    order_submitted=order_submitted,
                         ):
                             return await finalize_unconfirmed()
                         state = "checkout"
@@ -2289,7 +2297,11 @@ class EpicGames:
 
                 if await self._is_checkout_security_check_visible(page):
                     if not await self._resolve_checkout_security_check(
-                        page, agent, url, max_wait_ms=remaining_ms(600000), order_submitted=order_submitted
+                        page,
+                    agent,
+                    url,
+                    max_wait_ms=remaining_ms(600000),
+                    order_submitted=order_submitted,
                     ):
                         return await finalize_unconfirmed()
                     outcome = await self._observe_checkout_outcome(
@@ -2329,12 +2341,19 @@ class EpicGames:
                     )
                     if challenge_detected and await self._is_checkout_security_check_visible(page):
                         if not await self._resolve_checkout_security_check(
-                            page, agent, url, max_wait_ms=remaining_ms(600000), order_submitted=order_submitted
+                            page,
+                    agent,
+                    url,
+                    max_wait_ms=remaining_ms(600000),
+                    order_submitted=order_submitted,
                         ):
                             return await finalize_unconfirmed()
                     if challenge_detected:
                         outcome = await self._observe_checkout_outcome(
-                            page, url, timeout_ms=remaining_ms(30000), order_submitted=order_submitted
+                            page,
+                            url,
+                            timeout_ms=remaining_ms(30000),
+                            order_submitted=order_submitted,
                         )
                         logger.debug(f"Checkout outcome after extended probe: {outcome} | {url=}")
                         if outcome == "claimed":
