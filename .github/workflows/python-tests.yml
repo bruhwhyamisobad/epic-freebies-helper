@@ -60,12 +60,14 @@ jobs:
           app/services/playwright_visibility.py
           app/services/epic_authorization_service.py
           app/services/epic_totp_service.py
+          app/services/session_persistence.py
           app/utils.py
           tests/test_accounts.py
           tests/test_deployment_config.py
           tests/test_epic_authorization_service.py
           tests/test_login_visibility.py
           tests/test_log_redaction.py
+          tests/test_session_persistence.py
 
       - name: Run test suite
         run: uv run --locked pytest -q
