@@ -42,3 +42,12 @@ def test_gemini_provider_without_key_reports_clear_gemini_configuration_error(mo
     assert cfg.llm_configuration_error is not None
     assert "LLM_PROVIDER=gemini" in cfg.llm_configuration_error
     assert "GEMINI_API_KEY" in cfg.llm_configuration_error
+
+
+
+def test_browser_video_recording_is_disabled_by_default(monkeypatch):
+    monkeypatch.delenv("RECORD_VIDEO", raising=False)
+
+    cfg = EpicSettings(_env_file=None)
+
+    assert cfg.RECORD_VIDEO is False

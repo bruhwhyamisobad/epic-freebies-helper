@@ -77,7 +77,7 @@ async def execute_browser_tasks(headless: bool | str = True, *, collect_summary:
     """
     logger.info("[Step 1/3] Launching browser context...")
 
-    # Configure browser with anti-detection features and video recording
+    # Configure browser with anti-detection features; video recording is opt-in
     async with open_browser_context(headless=headless) as browser:
         # Initialize or reuse existing browser page
         page = browser.pages[0] if browser.pages else await browser.new_page()

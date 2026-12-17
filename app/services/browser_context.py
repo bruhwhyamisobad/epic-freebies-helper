@@ -21,6 +21,17 @@ _FALSE_VALUES = {"0", "false", "no", "off"}
 _PROXY_SCHEMES = {"http", "https", "socks4", "socks5"}
 
 
+def _video_recording_options() -> dict[str, object]:
+    if not settings.RECORD_VIDEO:
+        return {}
+
+    RECORD_DIR.mkdir(parents=True, exist_ok=True)
+    return {
+        "record_video_dir": str(RECORD_DIR),
+        "record_video_size": _VIEWPORT,
+    }
+
+
 def resolve_headless_mode(value: bool | str | None = None) -> bool | str:
     raw_value = os.getenv("HEADLESS") if value is None else value
     default: bool | str = "virtual" if sys.platform.startswith("linux") else False
@@ -100,8 +111,7 @@ def _camoufox_launch_options(headless: bool | str, proxy: dict[str, str] | None)
         "user_data_dir": user_data_dir,
         **profile_fingerprint(user_data_dir),
         "screen": screen,
-        "record_video_dir": RECORD_DIR,
-        "record_video_size": _VIEWPORT,
+        **_video_recording_options(),
         "firefox_user_prefs": firefox_user_prefs,
         "humanize": 0.2,
         "headless": headless,
@@ -119,8 +129,7 @@ def _playwright_launch_options(
         "user_data_dir": str(settings.user_data_dir_for("playwright")),
         "headless": False if headless == "virtual" else bool(headless),
         "viewport": _VIEWPORT,
-        "record_video_dir": str(RECORD_DIR),
-        "record_video_size": _VIEWPORT,
+        **_video_recording_options(),
     }
     if proxy is not None:
         options["proxy"] = proxy

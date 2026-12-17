@@ -130,6 +130,8 @@ WXPush is independent from Telegram and both can be enabled at once. Because WeC
 
 If shared cloud IP reputation causes unusually difficult hCaptcha challenges, you may optionally add a `BROWSER_PROXY` Secret. Supported forms are `http://username:password@host:port`, `https://...`, `socks4://...`, and `socks5://...`. Without it, browser networking is unchanged. Proxy quality, trust, and cost remain the user's responsibility.
 
+For troubleshooting, browser video recording is disabled by default. Set the `RECORD_VIDEO` Actions Variable to `true` to enable it for scheduled or manually triggered runs; leave it unset or set it to `false` for normal runs.
+
 If you also want to claim Epic's mobile (Android / iOS) weekly freebies, add these under `Variables`:
 
 | Variable | Example | Notes |

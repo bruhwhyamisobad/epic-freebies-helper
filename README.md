@@ -138,6 +138,8 @@ WXPush 与 Telegram 相互独立、可同时启用。受微信模板消息限制
 
 如果共享云 IP 导致 hCaptcha 风控明显加重，可选配置 `BROWSER_PROXY` Secret。支持 `http://用户名:密码@主机:端口`、`https://...`、`socks4://...` 和 `socks5://...`；未配置时浏览器网络路径保持不变。代理质量、可信度和费用由使用者自行负责。
 
+如需排查问题，可启用浏览器视频录制。默认关闭；在 GitHub Actions 的 `Variables` 中将 `RECORD_VIDEO` 设为 `true`，即可在定时或手动运行时启用。未设置或设为 `false` 时保持关闭。
+
 如果还想领取 Epic 移动端（Android / iOS）的本周免费游戏，在 `Variables` 里额外配置：
 
 | 配置名 | 示例值 | 说明 |

@@ -35,6 +35,7 @@ services:
       - BROWSER_BACKEND=auto
       - HEADLESS=virtual
       - BROWSER_PROXY=${BROWSER_PROXY:-}
+      - RECORD_VIDEO=${RECORD_VIDEO:-false}
       
       - DISABLE_BEZIER_TRAJECTORY=false
       - EXECUTION_TIMEOUT=120

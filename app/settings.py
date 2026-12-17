@@ -86,6 +86,9 @@ class EpicSettings(AgentConfig):
     BROWSER_PROXY: SecretStr | None = Field(
         default=None, description="Optional HTTP(S) or SOCKS proxy URL shared by browser backends."
     )
+    RECORD_VIDEO: bool = Field(
+        default=False, description="Record browser videos for troubleshooting; disabled by default."
+    )
 
     EPIC_ACCOUNTS: SecretStr | None = Field(
         default=None, description="Optional multiline email:password account list"
@@ -116,10 +119,6 @@ class EpicSettings(AgentConfig):
     ENABLE_APSCHEDULER: bool = Field(default=True)
     TASK_TIMEOUT_SECONDS: int = Field(default=900)
     AUTH_MAX_ATTEMPTS: int = Field(default=5, ge=3, le=8)
-    REDIS_URL: str = Field(default="redis://redis:6379/0")
-    CELERY_WORKER_CONCURRENCY: int = Field(default=1)
-    CELERY_TASK_TIME_LIMIT: int = Field(default=1200)
-    CELERY_TASK_SOFT_TIME_LIMIT: int = Field(default=900)
 
     @field_validator("GEMINI_API_KEY", mode="before")
     @classmethod

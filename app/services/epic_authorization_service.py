@@ -43,6 +43,13 @@ class EpicManualActionRequiredError(RuntimeError):
     pass
 
 
+class EpicLoginRefreshRequiredError(RuntimeError):
+    """Epic rejected a CAPTCHA session and requires a fresh sign-in page."""
+
+
+MAX_LOGIN_PAGE_RELOADS = 3
+
+
 class EpicAuthorization:
 
     def __init__(self, page: Page):
@@ -61,17 +68,13 @@ class EpicAuthorization:
 
         with suppress(Exception):
             result = await r.json()
-            result_json = json.dumps(result, indent=2, ensure_ascii=False)
-
             if "/id/api/login" in r.url and result.get("errorCode"):
                 self._login_error_signal.put_nowait(result)
-                logger.error(f"{r.request.method} {r.url} - {result_json}")
+                logger.error("Epic login API error | error_code={}", result.get("errorCode"))
             elif "/id/api/analytics" in r.url and result.get("accountId"):
                 self._is_login_success_signal.put_nowait(result)
             elif "/account/v2/refresh-csrf" in r.url and result.get("success", False) is True:
                 self._is_refresh_csrf_signal.put_nowait(result)
-            # else:
-            #     logger.debug(f"{r.request.method} {r.url} - {result_json}")
 
     @staticmethod
     def _drain_queue(queue: asyncio.Queue):
@@ -340,6 +343,127 @@ class EpicAuthorization:
 
         raise PlaywrightTimeoutError("Timed out waiting for Epic login form")
 
+    @staticmethod
+    def _is_stale_login_error(message: str) -> bool:
+        normalized = " ".join((message or "").casefold().split())
+        return any(
+            marker in normalized
+            for marker in ("incorrect response", "refresh the page", "reload the page")
+        )
+
+    async def _stale_login_form_error(self) -> str | None:
+        """Detect visible Epic/Talon errors that make the current CAPTCHA form unusable."""
+        selectors = (
+            ("#form-error-message", False),
+            ('[id^="talon_error_message"]', True),
+        )
+        for selector, talon_error in selectors:
+            with suppress(Exception):
+                locator = self.page.locator(selector).first
+                if not await locator.is_visible():
+                    continue
+                message = " ".join((await locator.inner_text(timeout=1000)).split())[:200]
+                if self._is_stale_login_error(message):
+                    return message
+                if talon_error and "try again" in message.casefold():
+                    return message
+        return None
+
+    async def _wait_for_password_or_challenge(
+        self, agent: AgentV, timeout_seconds: int = 180
+    ) -> None:
+        """Handle Epic's optional hCaptcha step between email submission and password entry."""
+        deadline = time.monotonic() + timeout_seconds
+        password_input = self.page.locator("#password")
+        email_input = self.page.locator("#email")
+        continue_button = self.page.locator("#continue")
+        captcha_attempts = 0
+        email_resubmits = 0
+        max_captcha_attempts = 3
+        max_email_resubmits = 2
+
+        while time.monotonic() < deadline:
+            stale_message = await self._stale_login_form_error()
+            if stale_message:
+                raise EpicLoginRefreshRequiredError(stale_message)
+
+            with suppress(Exception):
+                if await password_input.is_visible():
+                    return
+
+            if await self._has_visible_hcaptcha():
+                if captcha_attempts >= max_captcha_attempts:
+                    raise PlaywrightTimeoutError(
+                        "Epic kept showing an hCaptcha after the email sign-in step"
+                    )
+
+                captcha_attempts += 1
+                remaining = max(1.0, deadline - time.monotonic())
+                try:
+                    signal = await wait_for_challenge_signal(
+                        agent,
+                        context=f"login_after_email:{captcha_attempts}",
+                        timeout_seconds=min(
+                            settings.EXECUTION_TIMEOUT + settings.RESPONSE_TIMEOUT + 5,
+                            remaining,
+                        ),
+                    )
+                except Exception as err:
+                    stale_message = await self._stale_login_form_error()
+                    if stale_message:
+                        raise EpicLoginRefreshRequiredError(stale_message) from err
+                    logger.warning(
+                        "Email-step login captcha wait failed | attempt={}/{} | err={!r}",
+                        captcha_attempts,
+                        max_captcha_attempts,
+                        err,
+                    )
+                    continue
+
+                if signal is not ChallengeSignal.SUCCESS:
+                    logger.warning(
+                        "Email-step login captcha did not succeed | attempt={}/{} | signal={}",
+                        captcha_attempts,
+                        max_captcha_attempts,
+                        signal.value,
+                    )
+                    continue
+
+                # Let the CAPTCHA frame disappear before deciding whether Epic needs
+                # the email step submitted again. A still-visible frame is not a clear.
+                settle_deadline = min(deadline, time.monotonic() + 5)
+                captcha_still_visible = True
+                while time.monotonic() < settle_deadline:
+                    with suppress(Exception):
+                        if await password_input.is_visible():
+                            return
+                    if not await self._has_visible_hcaptcha():
+                        captcha_still_visible = False
+                        break
+                    await self.page.wait_for_timeout(250)
+
+                if captcha_still_visible:
+                    continue
+
+                with suppress(Exception):
+                    if await password_input.is_visible():
+                        return
+                if email_resubmits < max_email_resubmits:
+                    try:
+                        if await email_input.is_visible() and await continue_button.is_visible():
+                            email_resubmits += 1
+                            await continue_button.click(timeout=5000)
+                            continue
+                    except Exception:
+                        pass
+                continue
+
+            await self.page.wait_for_timeout(250)
+
+        raise PlaywrightTimeoutError(
+            "Timed out waiting for Epic's password form or an email-step security check"
+        )
+
     async def _goto_claim_page(self, attempts: int = 3) -> None:
         for attempt in range(1, attempts + 1):
             try:
@@ -462,6 +586,10 @@ class EpicAuthorization:
             return False
 
         while time.monotonic() < deadline:
+            stale_message = await self._stale_login_form_error()
+            if stale_message:
+                raise EpicLoginRefreshRequiredError(stale_message)
+
             if not self._login_error_signal.empty():
                 result = await self._login_error_signal.get()
                 error_code = result.get("errorCode", "unknown_error")
@@ -768,11 +896,76 @@ class EpicAuthorization:
             f"current_url={self.page.url}"
         )
 
-    async def _login(self) -> bool | None:
-        # 尽可能早地初始化机器人
-        agent = AgentV(page=self.page, agent_config=settings)
+    async def _complete_email_password_login(
+        self, point_url: str, agent: AgentV
+    ) -> None:
+        await self.page.goto(point_url, wait_until="domcontentloaded")
+        await self._wait_for_login_form(point_url)
 
-        # {{< SIGN IN PAGE >}}
+        email_input = self.page.locator("#email")
+        await email_input.fill(settings.EPIC_EMAIL)
+        await self.page.click("#continue")
+
+        # A security check can appear here, before Epic renders the password form.
+        await self._wait_for_password_or_challenge(agent)
+
+        password_input = self.page.locator("#password")
+        await expect(password_input).to_be_visible(timeout=10000)
+        await password_input.fill(settings.EPIC_PASSWORD.get_secret_value())
+        await self._submit_login_or_accept_challenge()
+
+        login_confirmed = False
+        for challenge_attempt in range(1, 4):
+            logger.debug("Solving login challenge attempt {}/3", challenge_attempt)
+            challenge_signal = ChallengeSignal.FAILURE
+            try:
+                challenge_signal = await wait_for_challenge_signal(
+                    agent,
+                    context=f"login:{challenge_attempt}",
+                    timeout_seconds=(
+                        settings.EXECUTION_TIMEOUT + settings.RESPONSE_TIMEOUT + 5
+                    ),
+                )
+            except Exception:
+                pass
+
+            try:
+                await self._await_login_outcome(point_url, agent, timeout_seconds=25)
+                login_confirmed = True
+                break
+            except PlaywrightTimeoutError:
+                if await self._has_visible_hcaptcha():
+                    logger.warning(
+                        "Login outcome timed out while captcha is still visible; "
+                        "retrying solve attempt {}/3 | signal={}",
+                        challenge_attempt,
+                        challenge_signal.value,
+                    )
+                    continue
+
+                if challenge_attempt < 3 and await self._resubmit_password_form():
+                    logger.warning(
+                        "Login captcha disappeared without authentication; resubmitted the "
+                        "password form before solve attempt {}/3",
+                        challenge_attempt + 1,
+                    )
+                    try:
+                        await self._await_login_outcome(point_url, agent, timeout_seconds=8)
+                        login_confirmed = True
+                        break
+                    except PlaywrightTimeoutError:
+                        if not await self._has_visible_hcaptcha():
+                            raise
+                    continue
+
+                raise
+
+        if not login_confirmed:
+            await self._await_login_outcome(point_url, agent, timeout_seconds=10)
+
+    async def _login(self) -> bool | None:
+        # Initialize the CAPTCHA agent before navigating to Epic's sign-in form.
+        agent = AgentV(page=self.page, agent_config=settings)
         logger.debug("Login with Email")
 
         try:
@@ -780,74 +973,34 @@ class EpicAuthorization:
             self._drain_queue(self._login_error_signal)
             self._drain_queue(self._is_refresh_csrf_signal)
 
-            point_url = "https://www.epicgames.com/account/personal?lang=en-US&productName=egs&sessionInvalidated=true"
-            await self.page.goto(point_url, wait_until="domcontentloaded")
-            await self._wait_for_login_form(point_url)
-
-            # 1. 使用电子邮件地址登录
-            email_input = self.page.locator("#email")
-            await email_input.fill(settings.EPIC_EMAIL)
-
-            # 2. 点击继续按钮
-            await self.page.click("#continue")
-
-            # 3. 输入密码
-            password_input = self.page.locator("#password")
-            await expect(password_input).to_be_visible(timeout=10000)
-            await password_input.fill(settings.EPIC_PASSWORD.get_secret_value())
-
-            # 4. 点击登录按钮，触发人机挑战值守监听器
-            # Active hCaptcha checkbox
-            await self._submit_login_or_accept_challenge()
-
-            login_confirmed = False
-            for challenge_attempt in range(1, 4):
-                logger.debug("Solving login challenge attempt {}/3", challenge_attempt)
-                challenge_signal = ChallengeSignal.FAILURE
+            point_url = (
+                "https://www.epicgames.com/account/personal"
+                "?lang=en-US&productName=egs&sessionInvalidated=true"
+            )
+            for refresh_attempt in range(MAX_LOGIN_PAGE_RELOADS + 1):
                 try:
-                    challenge_signal = await wait_for_challenge_signal(
-                        agent,
-                        context=f"login:{challenge_attempt}",
-                        timeout_seconds=(
-                            settings.EXECUTION_TIMEOUT + settings.RESPONSE_TIMEOUT + 5
-                        ),
-                    )
-                except Exception:
-                    pass
-
-                try:
-                    await self._await_login_outcome(point_url, agent, timeout_seconds=25)
-                    login_confirmed = True
+                    await self._complete_email_password_login(point_url, agent)
                     break
-                except PlaywrightTimeoutError:
-                    if await self._has_visible_hcaptcha():
-                        logger.warning(
-                            "Login outcome timed out while captcha is still visible; "
-                            "retrying solve attempt {}/3 | signal={}",
-                            challenge_attempt,
-                            challenge_signal.value,
-                        )
-                        continue
+                except EpicLoginRefreshRequiredError as err:
+                    if refresh_attempt >= MAX_LOGIN_PAGE_RELOADS:
+                        raise RuntimeError(
+                            "Epic kept rejecting the login CAPTCHA after "
+                            f"{MAX_LOGIN_PAGE_RELOADS} page reloads: {err}"
+                        ) from err
 
-                    if challenge_attempt < 3 and await self._resubmit_password_form():
-                        logger.warning(
-                            "Login captcha disappeared without authentication; resubmitted the "
-                            "password form before solve attempt {}/3",
-                            challenge_attempt + 1,
-                        )
-                        try:
-                            await self._await_login_outcome(point_url, agent, timeout_seconds=8)
-                            login_confirmed = True
-                            break
-                        except PlaywrightTimeoutError:
-                            if not await self._has_visible_hcaptcha():
-                                raise
-                        continue
+                    logger.warning(
+                        "Epic rejected the login CAPTCHA session; reloading the sign-in page "
+                        "and restarting the email/password steps ({}/{}) | reason={}",
+                        refresh_attempt + 1,
+                        MAX_LOGIN_PAGE_RELOADS,
+                        str(err)[:200],
+                    )
+                    self._drain_queue(self._is_login_success_signal)
+                    self._drain_queue(self._login_error_signal)
+                    self._drain_queue(self._is_refresh_csrf_signal)
+                    detach_agent_listener(self.page, agent)
+                    agent = AgentV(page=self.page, agent_config=settings)
 
-                    raise
-
-            if not login_confirmed:
-                await self._await_login_outcome(point_url, agent, timeout_seconds=10)
             logger.success("Login success")
 
             if self._needs_mfa_setup_prompt() and not await self._dismiss_mfa_setup_prompt(
