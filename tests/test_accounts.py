@@ -76,6 +76,7 @@ def fake_settings(monkeypatch):
         EPIC_ACCOUNTS = None
         EPIC_EMAIL = ""
         EPIC_PASSWORD = SecretStr("")
+        BROWSER_PROXY = None
 
     settings_obj = _Settings()
     settings_mod.settings = settings_obj
@@ -221,3 +222,123 @@ def test_run_accounts_fully_invalid_without_legacy_credentials_fails_early(
 
     with pytest.raises(RuntimeError, match="contains no valid entries"):
         asyncio.run(deploy_module._run_accounts(headless=True))
+
+
+
+def test_parse_json_accounts_with_individual_and_global_fallback_proxy():
+    raw = (
+        '[{"email":"one@example.com","password":"one-pass",'
+        '"proxy":"socks5://proxy-user:proxy-pass@proxy.example:1080"},'
+        '{"email":"two@example.com","password":"two-pass"}]'
+    )
+    parsed, invalid = accounts.parse_multi_accounts_with_proxy(raw)
+
+    assert invalid == []
+    assert parsed == [
+        ("one@example.com", "one-pass", "socks5://proxy-user:proxy-pass@proxy.example:1080"),
+        ("two@example.com", "two-pass", None),
+    ]
+
+
+def test_parse_legacy_account_lines_remains_unchanged_with_proxy_aware_parser():
+    parsed, invalid = accounts.parse_multi_accounts_with_proxy(
+        "one@example.com:pass:with:colon\ntwo@example.com:two-pass"
+    )
+
+    assert invalid == []
+    assert parsed == [
+        ("one@example.com", "pass:with:colon", None),
+        ("two@example.com", "two-pass", None),
+    ]
+
+
+def test_json_account_proxy_validation_rejects_unsafe_or_malformed_urls():
+    bad_values = [
+        "ftp://proxy.example:21",
+        "http://proxy.example:8080/private-path",
+        "http://proxy.example:99999",
+        "http://proxy.example:8080?token=secret",
+        "http://",
+    ]
+    for proxy in bad_values:
+        import json
+
+        raw = json.dumps([{"email": "user@example.com", "password": "pass", "proxy": proxy}])
+        parsed, invalid = accounts.parse_multi_accounts_with_proxy(raw)
+        assert parsed == []
+        assert invalid == [1]
+
+
+def test_json_account_parser_does_not_echo_password_or_proxy_in_errors():
+    import json
+
+    secret_password = "do-not-echo-password"
+    secret_proxy = "socks5://private-user:private-pass@proxy.example:1080"
+    raw = json.dumps(
+        [{"email": "not-an-email", "password": secret_password, "proxy": secret_proxy}]
+    )
+
+    parsed, invalid = accounts.parse_multi_accounts_with_proxy(raw)
+
+    assert parsed == []
+    assert invalid == [1]
+    assert secret_password not in repr(invalid)
+    assert secret_proxy not in repr(invalid)
+
+
+def test_swap_account_selects_proxy_and_restores_global_fallback(fake_settings):
+    global_proxy = SecretStr("http://global-proxy.example:3128")
+    accounts.swap_account(
+        "one@example.com",
+        "one-pass",
+        proxy="socks5://account-proxy.example:1080",
+        default_proxy=global_proxy,
+    )
+    assert fake_settings.BROWSER_PROXY.get_secret_value() == "socks5://account-proxy.example:1080"
+
+    accounts.swap_account(
+        "two@example.com",
+        "two-pass",
+        proxy=None,
+        default_proxy=global_proxy,
+    )
+    assert fake_settings.BROWSER_PROXY is global_proxy
+
+
+
+def test_execute_multiple_accounts_applies_individual_proxy_and_global_fallback(
+    monkeypatch, deploy_module
+):
+    from pydantic import SecretStr
+
+    default_proxy = SecretStr("http://global-proxy.example:3128")
+    monkeypatch.setattr(deploy_module.settings, "BROWSER_PROXY", default_proxy)
+    applied = []
+    completed = []
+
+    def swap(email, password, *, proxy=None, default_proxy=None):
+        applied.append((email, password, proxy, default_proxy))
+
+    async def runner(headless=True, *, account_label=None):
+        completed.append(account_label)
+        return None
+
+    monkeypatch.setattr(deploy_module, "swap_account", swap)
+    monkeypatch.setattr(deploy_module, "execute_browser_tasks_with_notification", runner)
+
+    accounts_with_routes = [
+        ("one@example.com", "one-pass", "socks5://one-proxy.example:1080"),
+        ("two@example.com", "two-pass", None),
+    ]
+    asyncio.run(deploy_module.execute_multiple_accounts(accounts_with_routes, headless=False))
+
+    assert applied == [
+        (
+            "one@example.com",
+            "one-pass",
+            "socks5://one-proxy.example:1080",
+            default_proxy,
+        ),
+        ("two@example.com", "two-pass", None, default_proxy),
+    ]
+    assert completed == ["on***@example.com", "tw***@example.com"]

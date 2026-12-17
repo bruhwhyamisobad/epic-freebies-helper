@@ -21,6 +21,13 @@ class FakeLocator:
     def first(self):
         return self
 
+    async def count(self):
+        return 1
+
+    def nth(self, index):
+        assert index == 0
+        return self
+
     async def is_visible(self):
         if self.selector == "#password":
             return self.page.password_visible
@@ -32,10 +39,22 @@ class FakeLocator:
             return bool(self.page.error_message)
         return False
 
+    async def evaluate(self, expression, editable=False, timeout=None):
+        visible = await self.is_visible()
+        if editable:
+            if self.selector == "#email" and self.page.email_readonly:
+                return False
+            if self.selector == "#password" and self.page.password_readonly:
+                return False
+        return visible
+
     async def inner_text(self, timeout=None):
         if self.selector == "#form-error-message":
             return self.page.error_message
         return ""
+
+    async def fill(self, value, timeout=None):
+        self.page.filled[self.selector] = value
 
     async def click(self, timeout=None):
         self.page.continue_clicks += 1
@@ -52,14 +71,22 @@ class FakePage:
         continue_visible=False,
         password_on_continue=False,
         error_message="",
+        url="https://www.epicgames.com/id/login/mfa?lang=en-US",
     ):
+        self.url = url
+        self.email_readonly = False
+        self.password_readonly = False
         self.password_visible = password_visible
         self.email_visible = email_visible
         self.continue_visible = continue_visible
         self.password_on_continue = password_on_continue
         self.error_message = error_message
         self.continue_clicks = 0
+        self.filled = {}
         self.frames = []
+
+    async def goto(self, url, wait_until=None):
+        self.url = url
 
     def locator(self, selector):
         return FakeLocator(self, selector)
@@ -152,3 +179,59 @@ def test_login_api_errors_log_only_the_error_code():
     assert "errors.com.epicgames.accountportal.invalid_credentials" in output
     assert private_email not in output
     assert private_detail not in output
+
+
+
+def test_accepted_totp_redirect_to_session_invalidated_page_finishes_login(monkeypatch):
+    page = FakePage(url="https://www.epicgames.com/account/personal?lang=en-US&sessionInvalidated=true")
+    authorization = EpicAuthorization(page)
+    authorization._totp_attempts = 1
+    authorization._mfa_code_submitted_at = auth_module.time.monotonic() - 3
+
+    async def no_security_check():
+        return False
+
+    monkeypatch.setattr(authorization, "_has_visible_hcaptcha", no_security_check)
+
+    asyncio.run(
+        authorization._await_login_outcome(
+            "https://www.epicgames.com/account/personal?lang=en-US&sessionInvalidated=true",
+            object(),
+            timeout_seconds=5,
+        )
+    )
+
+
+
+def test_readonly_email_with_visible_password_uses_password_step(monkeypatch):
+    from pydantic import SecretStr
+
+    page = FakePage(password_visible=True, email_visible=True)
+    page.email_readonly = True
+    authorization = EpicAuthorization(page)
+
+    async def no_wait_for_email_form(point_url):
+        return None
+
+    async def no_submit_click():
+        return None
+
+    async def no_login_outcome(point_url, agent, timeout_seconds=300):
+        return None
+
+    async def no_captcha_wait(agent, *, context, timeout_seconds):
+        return ChallengeSignal.FAILURE
+
+    monkeypatch.setattr(authorization, "_wait_for_login_form", no_wait_for_email_form)
+    monkeypatch.setattr(authorization, "_submit_login_or_accept_challenge", no_submit_click)
+    monkeypatch.setattr(authorization, "_await_login_outcome", no_login_outcome)
+    monkeypatch.setattr(auth_module, "wait_for_challenge_signal", no_captcha_wait)
+    monkeypatch.setattr(auth_module.settings, "EPIC_EMAIL", "user@example.test")
+    monkeypatch.setattr(auth_module.settings, "EPIC_PASSWORD", SecretStr("test-password"))
+
+    asyncio.run(
+        authorization._complete_email_password_login("https://example.test/login", object())
+    )
+
+    assert page.filled == {"#password": "test-password"}
+    assert page.continue_clicks == 0

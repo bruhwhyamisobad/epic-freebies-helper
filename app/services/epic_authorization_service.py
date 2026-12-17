@@ -22,6 +22,7 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from extensions.hcaptcha_runtime import detach_agent_listener, wait_for_challenge_signal
 from services.epic_totp_service import redact_totp_inputs, submit_totp_challenge, totp_login_enabled
+from services.playwright_visibility import first_shown, form_step, locator_is_shown, press_submit
 from settings import SCREENSHOTS_DIR, settings
 
 URL_CLAIM = "https://store.epicgames.com/en-US/free-games"
@@ -61,6 +62,7 @@ class EpicAuthorization:
         self._totp_attempts = 0
         self._invalid_totp_rejections = 0
         self._last_captcha_totp_refresh_at = 0.0
+        self._mfa_code_submitted_at: float | None = None
 
     async def _on_response_anything(self, r: Response):
         if r.request.method != "POST" or "talon" in r.url:
@@ -313,11 +315,8 @@ class EpicAuthorization:
     async def _wait_for_login_form(self, point_url: str) -> None:
         deadline = time.monotonic() + 45
         recovery_attempts = 0
-        email_input = self.page.locator("#email")
-
         while time.monotonic() < deadline:
-            with suppress(Exception):
-                await expect(email_input).to_be_visible(timeout=1000)
+            if await form_step(self.page) in {"email", "password"}:
                 return
 
             if await self._has_pre_login_security_check():
@@ -360,7 +359,7 @@ class EpicAuthorization:
         for selector, talon_error in selectors:
             with suppress(Exception):
                 locator = self.page.locator(selector).first
-                if not await locator.is_visible():
+                if not await locator_is_shown(locator):
                     continue
                 message = " ".join((await locator.inner_text(timeout=1000)).split())[:200]
                 if self._is_stale_login_error(message):
@@ -374,9 +373,6 @@ class EpicAuthorization:
     ) -> None:
         """Handle Epic's optional hCaptcha step between email submission and password entry."""
         deadline = time.monotonic() + timeout_seconds
-        password_input = self.page.locator("#password")
-        email_input = self.page.locator("#email")
-        continue_button = self.page.locator("#continue")
         captcha_attempts = 0
         email_resubmits = 0
         max_captcha_attempts = 3
@@ -387,9 +383,8 @@ class EpicAuthorization:
             if stale_message:
                 raise EpicLoginRefreshRequiredError(stale_message)
 
-            with suppress(Exception):
-                if await password_input.is_visible():
-                    return
+            if await first_shown(self.page, ("#password",), editable=True) is not None:
+                return
 
             if await self._has_visible_hcaptcha():
                 if captcha_attempts >= max_captcha_attempts:
@@ -434,9 +429,8 @@ class EpicAuthorization:
                 settle_deadline = min(deadline, time.monotonic() + 5)
                 captcha_still_visible = True
                 while time.monotonic() < settle_deadline:
-                    with suppress(Exception):
-                        if await password_input.is_visible():
-                            return
+                    if await first_shown(self.page, ("#password",), editable=True) is not None:
+                        return
                     if not await self._has_visible_hcaptcha():
                         captcha_still_visible = False
                         break
@@ -445,17 +439,14 @@ class EpicAuthorization:
                 if captcha_still_visible:
                     continue
 
-                with suppress(Exception):
-                    if await password_input.is_visible():
-                        return
+                if await first_shown(self.page, ("#password",), editable=True) is not None:
+                    return
                 if email_resubmits < max_email_resubmits:
-                    try:
-                        if await email_input.is_visible() and await continue_button.is_visible():
-                            email_resubmits += 1
-                            await continue_button.click(timeout=5000)
-                            continue
-                    except Exception:
-                        pass
+                    email_input = await first_shown(self.page, ("#email",), editable=True)
+                    if email_input is not None:
+                        email_resubmits += 1
+                        await press_submit(self.page, ("#continue", 'form button[type="submit"]'))
+                        continue
                 continue
 
             await self.page.wait_for_timeout(250)
@@ -556,6 +547,7 @@ class EpicAuthorization:
                     extend_deadline("mfa-page-disappeared", 60)
                     return
                 raise EpicAuthenticationFatalError(reason)
+            self._mfa_code_submitted_at = time.monotonic()
             extend_deadline("totp-submit", 120)
 
         async def wait_for_mfa_captcha_settle(seconds: int = 8) -> bool:
@@ -694,6 +686,18 @@ class EpicAuthorization:
                 await submit_fresh_totp("mfa_page")
                 continue
 
+            if (
+                self._mfa_code_submitted_at is not None
+                and not self._is_mfa_page()
+                and "/id/login" not in self.page.url.lower()
+                and time.monotonic() - self._mfa_code_submitted_at >= 2.0
+            ):
+                logger.success(
+                    "Epic left the MFA sign-in page after an authenticator code submission; "
+                    "continuing to independent store-session verification"
+                )
+                return
+
             if not self._is_mfa_page() and "/id/login" not in self.page.url:
                 if "true" == await self._get_login_status(timeout_ms=500, warn_timeout=False):
                     return
@@ -710,12 +714,13 @@ class EpicAuthorization:
             await old_page.close()
 
     async def _resubmit_password_form(self) -> bool:
-        password_input = self.page.locator("#password")
-        sign_in_button = self.page.locator("#sign-in")
-
         try:
-            await password_input.wait_for(state="visible", timeout=1000)
-            await sign_in_button.wait_for(state="visible", timeout=1000)
+            password_input = await first_shown(self.page, ("#password",), editable=True)
+            sign_in_button = await first_shown(
+                self.page, ("#sign-in", 'form button[type="submit"]')
+            )
+            if password_input is None or sign_in_button is None:
+                return False
 
             if not await password_input.input_value(timeout=1000):
                 await password_input.fill(settings.EPIC_PASSWORD.get_secret_value())
@@ -723,8 +728,6 @@ class EpicAuthorization:
             await sign_in_button.click(timeout=5000, no_wait_after=True)
             await self.page.wait_for_timeout(1000)
             return True
-        except PlaywrightTimeoutError:
-            return False
         except Exception as err:
             logger.warning("Could not resubmit Epic password form after captcha reset: {!r}", err)
             return False
@@ -736,8 +739,21 @@ class EpicAuthorization:
             )
             return
 
+        sign_in_button = await first_shown(
+            self.page, ("#sign-in", 'form button[type="submit"]')
+        )
+        if sign_in_button is None:
+            if await self._has_visible_hcaptcha():
+                logger.warning(
+                    "Login hCaptcha replaced the sign-in button during submission; "
+                    "entering solve loop"
+                )
+                return
+            await self.page.keyboard.press("Enter")
+            return
+
         try:
-            await self.page.locator("#sign-in").click(timeout=10000, no_wait_after=True)
+            await sign_in_button.click(timeout=10000, no_wait_after=True)
         except PlaywrightTimeoutError:
             if await self._has_visible_hcaptcha():
                 logger.warning(
@@ -902,15 +918,28 @@ class EpicAuthorization:
         await self.page.goto(point_url, wait_until="domcontentloaded")
         await self._wait_for_login_form(point_url)
 
-        email_input = self.page.locator("#email")
-        await email_input.fill(settings.EPIC_EMAIL)
-        await self.page.click("#continue")
+        email_input = await first_shown(self.page, ("#email",), editable=True)
+        password_input = await first_shown(self.page, ("#password",), editable=True)
 
-        # A security check can appear here, before Epic renders the password form.
-        await self._wait_for_password_or_challenge(agent)
+        # Some Epic layouts show both editable fields together; others retain a read-only
+        # email field while asking only for the password. Submit the first step only when
+        # the password field is not already the active, editable form.
+        if email_input is not None:
+            await email_input.fill(settings.EPIC_EMAIL)
 
-        password_input = self.page.locator("#password")
-        await expect(password_input).to_be_visible(timeout=10000)
+        if password_input is None:
+            if email_input is None:
+                raise PlaywrightTimeoutError(
+                    "Epic sign-in page has neither an editable email nor password field"
+                )
+            await press_submit(self.page, ("#continue", 'form button[type="submit"]'))
+
+            # A security check can appear here, before Epic renders the password form.
+            await self._wait_for_password_or_challenge(agent)
+            password_input = await first_shown(self.page, ("#password",), editable=True)
+
+        if password_input is None:
+            raise PlaywrightTimeoutError("Timed out waiting for Epic's visible password field")
         await password_input.fill(settings.EPIC_PASSWORD.get_secret_value())
         await self._submit_login_or_accept_challenge()
 
@@ -964,6 +993,7 @@ class EpicAuthorization:
             await self._await_login_outcome(point_url, agent, timeout_seconds=10)
 
     async def _login(self) -> bool | None:
+        self._mfa_code_submitted_at = None
         # Initialize the CAPTCHA agent before navigating to Epic's sign-in form.
         agent = AgentV(page=self.page, agent_config=settings)
         logger.debug("Login with Email")
@@ -1039,6 +1069,7 @@ class EpicAuthorization:
         self._totp_attempts = 0
         self._invalid_totp_rejections = 0
         self._last_captcha_totp_refresh_at = 0.0
+        self._mfa_code_submitted_at = None
 
         max_attempts = settings.AUTH_MAX_ATTEMPTS
         for attempt in range(1, max_attempts + 1):

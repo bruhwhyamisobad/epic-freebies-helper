@@ -21,7 +21,12 @@ from apscheduler.triggers.cron import CronTrigger
 from loguru import logger
 from pytz import timezone
 
-from accounts import get_epic_accounts_raw, mask_email, parse_multi_accounts, swap_account
+from accounts import (
+    get_epic_accounts_raw,
+    mask_email,
+    parse_multi_accounts_with_proxy,
+    swap_account,
+)
 from services.epic_authorization_service import EpicAuthorization
 from services.browser_context import open_browser_context, resolve_headless_mode
 from services.epic_collection_summary_service import collect_epic_games_with_summary
@@ -174,15 +179,16 @@ async def execute_browser_tasks_with_notification(
 
 
 async def execute_multiple_accounts(
-    accounts: list[tuple[str, str]], headless: bool | str = True
+    accounts: list[tuple[str, str, str | None]], headless: bool | str = True
 ) -> None:
     """Run collection for an explicitly enabled, fully valid multi-account list."""
     total = len(accounts)
+    default_proxy = settings.BROWSER_PROXY
     succeeded = 0
     rate_limited_accounts: list[str] = []
     failed_accounts: list[str] = []
 
-    for index, (email, password) in enumerate(accounts, 1):
+    for index, (email, password, account_proxy) in enumerate(accounts, 1):
         masked_email = mask_email(email)
         logger.info("=" * 60)
         logger.info("Processing account {}/{}: {}", index, total, masked_email)
@@ -190,7 +196,12 @@ async def execute_multiple_accounts(
 
         try:
             # Swap active credentials so user_data_dir and login use this account.
-            swap_account(email, password)
+            swap_account(
+                email,
+                password,
+                proxy=account_proxy,
+                default_proxy=default_proxy,
+            )
             outcome = await execute_browser_tasks_with_notification(
                 headless=headless, account_label=masked_email
             )
@@ -247,7 +258,7 @@ async def _run_accounts(headless: bool | str = True) -> None:
         await execute_browser_tasks_with_notification(headless=headless)
         return
 
-    accounts, invalid_lines = parse_multi_accounts(raw)
+    accounts, invalid_lines = parse_multi_accounts_with_proxy(raw)
 
     if not accounts:
         email = (settings.EPIC_EMAIL or "").strip()

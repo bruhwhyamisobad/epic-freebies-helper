@@ -10,6 +10,8 @@ import pyotp
 from loguru import logger
 from playwright.async_api import Locator, Page, expect
 
+from services.playwright_visibility import locator_is_shown
+
 TOTP_INPUT_SELECTORS = (
     "input[autocomplete='one-time-code']",
     "input[name='code']",
@@ -125,7 +127,7 @@ async def _visible_indexes(page: Page, selector: str, limit: int) -> list[int]:
     count = await locator.count()
     for index in range(count):
         with suppress(Exception):
-            if await locator.nth(index).is_visible():
+            if await locator_is_shown(locator.nth(index), editable=True):
                 indexes.append(index)
                 if len(indexes) >= limit:
                     break

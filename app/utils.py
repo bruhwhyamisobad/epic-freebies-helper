@@ -143,6 +143,13 @@ def _format_log_record(record) -> str:
 
 def init_log(**sink_channel):
     """Initialize stdout and file log sinks with diagnose=False and secret redaction."""
+    # Legacy Windows consoles may default to cp1252/cp1251 and crash Loguru when
+    # a Playwright error or status message contains Unicode characters.
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    except (AttributeError, ValueError):
+        pass
+
     log_level = os.getenv("LOG_LEVEL", "DEBUG").upper()
     logger.remove()
     logger.configure(patcher=_redacting_patcher)

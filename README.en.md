@@ -223,6 +223,15 @@ user2@example.com:password2
 user3@example.com:password3
 ```
 
+You can also use a JSON array when accounts need different network routes. Each account may include an optional `proxy`; accounts without one continue to use the global `BROWSER_PROXY` Secret.
+
+```json
+[
+  {"email": "user1@example.com", "password": "password1", "proxy": "socks5://user:pass@proxy.example:1080"},
+  {"email": "user2@example.com", "password": "password2"}
+]
+```
+
 Notes:
 
 - If `EPIC_ACCOUNTS` is unset or empty, the exact legacy single-account path is used. There is no credential swapping and no aggregated exception wrapping.
@@ -396,44 +405,40 @@ cd epic-freebies-helper
 
 ### 2. Edit the configuration
 
-The main entry is [`docker/docker-compose.yaml`](docker/docker-compose.yaml).
+Edit [`docker/.env`](docker/.env). Compose loads this file into the container, so put your
+Epic credentials and model API key there. Set `EPIC_TOTP_SECRET` only when using authenticator
+app two-factor authentication. For multiple accounts, `EPIC_ACCOUNTS` accepts the existing
+one-account-per-line format or the JSON format documented in the multi-account section.
 
-GLM example:
+For GLM, set:
 
-```yaml
-environment:
-  - LLM_PROVIDER=glm
-  - GLM_API_KEY=your_glm_key
-  - GLM_BASE_URL=https://open.bigmodel.cn/api/paas/v4
-  - GLM_MODEL=glm-4.6v
+```dotenv
+LLM_PROVIDER=glm
+GLM_API_KEY=your_glm_key
+GLM_BASE_URL=https://open.bigmodel.cn/api/paas/v4
+GLM_MODEL=glm-4.6v
 ```
 
-Official Gemini API example:
+For the official Gemini API, set:
 
-```yaml
-environment:
-  - LLM_PROVIDER=gemini
-  - GEMINI_API_KEY=your_gemini_key
-  - GEMINI_BASE_URL=
-  - GEMINI_MODEL=gemini-2.5-pro
+```dotenv
+LLM_PROVIDER=gemini
+GEMINI_API_KEY=your_gemini_key
+GEMINI_BASE_URL=
+GEMINI_MODEL=gemini-2.5-pro
 ```
 
-AiHubMix example:
-
-```yaml
-environment:
-  - LLM_PROVIDER=gemini
-  - GEMINI_API_KEY=your_key
-  - GEMINI_BASE_URL=https://aihubmix.com
-  - GEMINI_MODEL=gemini-2.5-pro
-```
+For AiHubMix, set `GEMINI_BASE_URL=https://aihubmix.com`.
 
 ### 3. Start the stack
 
 ```bash
+cd docker
 docker compose up -d --build
 ```
 
+The Compose file builds the image from the checked-out source. Runtime browser profiles and
+session data stay in the mounted `docker/volumes` directory and are excluded from the image.
 ---
 
 ## Additional Documentation
