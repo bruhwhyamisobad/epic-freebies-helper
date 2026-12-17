@@ -9,9 +9,9 @@ import json
 import re
 import time
 from contextlib import suppress
-from urllib.parse import urljoin, urlsplit
 from datetime import UTC, datetime
 from typing import Any, List
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from hcaptcha_challenger.agent import AgentV
