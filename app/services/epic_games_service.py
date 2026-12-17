@@ -27,7 +27,7 @@ from extensions.diagnostics import sanitize_diagnostic_html, sanitize_diagnostic
 from extensions.hcaptcha_runtime import detach_agent_listener, wait_for_challenge_signal
 from models import OrderItem, Order
 from models import PromotionGame
-from services.epic_authorization_service import EpicManualActionRequiredError
+from services.epic_authorization_service import EpicAuthorization, EpicManualActionRequiredError
 from settings import settings, RUNTIME_DIR
 
 try:
@@ -572,16 +572,7 @@ class EpicAgent:
 
     async def _load_order_history_payload(self) -> dict | None:
         try:
-            await self.page.goto(URL_ORDER_HISTORY, wait_until="domcontentloaded", timeout=15000)
-            text_content = ""
-            with suppress(Exception):
-                text_content = await self.page.text_content("//pre", timeout=5000) or ""
-            if not text_content:
-                text_content = await self.page.locator("body").inner_text(timeout=5000)
-            data = json.loads(text_content or "{}")
-            if not isinstance(data.get("orders"), list):
-                raise RuntimeError("Epic order history payload did not contain an orders list")
-            return data
+            return await EpicAuthorization(self.page)._fetch_order_history_payload()
         except Exception as err:
             logger.warning("Failed to load Epic order history session probe: {!r}", err)
             return None
@@ -1916,132 +1907,112 @@ class EpicGames:
                 await challenge_task
 
     async def _resolve_checkout_security_check(
-        self,
-        page: Page,
-        agent: AgentV,
-        url: str,
-        max_wait_ms: int = 600000,
-        *,
-        order_submitted: bool = False,
+        self, page: Page, agent: AgentV, url: str, max_wait_ms: int = 600000,
+        *, order_submitted: bool = False, max_consecutive_failures: int = 3,
     ) -> bool:
         await self._raise_if_free_game_rate_limited(page, url)
         if not await self._is_checkout_security_check_visible(page):
-            return True
+            if await self._is_claimed_state(page, url, order_submitted=order_submitted):
+                return True
+            logger.warning(
+                "Checkout security check disappeared before a successful solve was confirmed - {}", url
+            )
+            return False
 
         logger.warning(f"Checkout security check detected - starting solve loop. {url=}")
-
         started_at = time.monotonic()
         attempt = 0
+        last_solve_clean = False
+        consecutive_failures = 0
+        failure_limit = max(1, max_consecutive_failures)
 
         while (time.monotonic() - started_at) * 1000 < max_wait_ms:
             attempt += 1
             await self._raise_if_free_game_rate_limited(page, url)
-
             if await self._is_claimed_state(page, url, order_submitted=order_submitted):
                 logger.success(f"Checkout security check resolved into claimed state - {url=}")
                 return True
 
             if not await self._is_checkout_security_check_visible(page):
                 outcome = await self._observe_checkout_outcome(
-                    page, url, timeout_ms=min(10000, max_wait_ms), order_submitted=order_submitted
+                    page, url,
+                    timeout_ms=min(10000, max(0, int(max_wait_ms - (time.monotonic() - started_at) * 1000))),
+                    order_submitted=order_submitted,
                 )
-                if outcome in {"claimed", "checkout"}:
-                    logger.success(
-                        "Checkout security check cleared before solve attempt {} into {} - {}",
-                        attempt,
-                        outcome,
-                        url,
-                    )
+                if outcome == "claimed":
                     return True
-                logger.warning(
-                    "Checkout security check disappeared without a recoverable checkout state - {}",
-                    url,
-                )
+                if outcome == "checkout" and last_solve_clean:
+                    logger.success("Checkout security check cleared after a successful solve - {}", url)
+                    return True
+                logger.warning("Checkout security check disappeared without a successful solve or confirmed claim - {}",url)
                 return False
 
             elapsed_seconds = int(time.monotonic() - started_at)
-            logger.info(
-                f"Solving checkout security check (attempt {attempt}, elapsed {elapsed_seconds}s)"
-            )
-
+            logger.info(f"Solving checkout security check (attempt {attempt}, elapsed {elapsed_seconds}s)")
             if attempt <= 3 or attempt % 2 == 0:
-                await self._capture_purchase_debug(
-                    page, f"checkout_security_check_attempt_{attempt}", url
-                )
-
+                await self._capture_purchase_debug(page, f"checkout_security_check_attempt_{attempt}", url)
             await page.wait_for_timeout(2500)
 
             try:
                 remaining_seconds = max(1.0, max_wait_ms / 1000 - (time.monotonic() - started_at))
                 challenge_signal = await self._wait_for_challenge_or_claim(
-                    page,
-                    agent,
-                    url,
-                    context=f"checkout:{attempt}",
-                    timeout_seconds=min(
-                        settings.EXECUTION_TIMEOUT + settings.RESPONSE_TIMEOUT + 5,
-                        remaining_seconds,
-                    ),
+                    page, agent, url, context=f"checkout:{attempt}",
+                    timeout_seconds=min(settings.EXECUTION_TIMEOUT + settings.RESPONSE_TIMEOUT + 5, remaining_seconds),
                     order_submitted=order_submitted,
                 )
                 if challenge_signal is None:
                     return True
-                if challenge_signal is not ChallengeSignal.SUCCESS:
+                if challenge_signal is ChallengeSignal.SUCCESS:
+                    last_solve_clean = True
+                    consecutive_failures = 0
+                else:
+                    last_solve_clean = False
+                    consecutive_failures += 1
                     logger.warning(
                         "Checkout hCaptcha did not succeed | attempt={} | signal={} | url={}",
-                        attempt,
-                        challenge_signal.value,
-                        url,
+                        attempt, challenge_signal.value, url
                     )
             except Exception as err:
-                logger.warning(
-                    f"Checkout security check solve attempt failed (attempt {attempt}): {err}"
-                )
+                last_solve_clean = False
+                consecutive_failures += 1
+                logger.warning(f"Checkout security check solve attempt failed (attempt {attempt}): {err}")
                 if attempt <= 3 or attempt % 2 == 0:
-                    await self._capture_purchase_debug(
-                        page, f"checkout_security_check_failed_{attempt}", url
-                    )
+                    with suppress(Exception):
+                        await self._capture_purchase_debug(page, f"checkout_security_check_failed_{attempt}", url)
 
             await page.wait_for_timeout(1500)
-
             if await self._is_claimed_state(page, url, order_submitted=order_submitted):
-                logger.success(
-                    f"Checkout security check solved successfully into claimed state - {url=}"
-                )
                 return True
 
             if not await self._is_checkout_security_check_visible(page):
                 outcome = await self._observe_checkout_outcome(
-                    page,
-                    url,
-                    timeout_ms=min(
-                        10000, max(0, int(max_wait_ms - (time.monotonic() - started_at) * 1000))
-                    ),
+                    page, url,
+                    timeout_ms=min(10000, max(0, int(max_wait_ms - (time.monotonic() - started_at) * 1000))),
                     order_submitted=order_submitted,
                 )
-                if outcome in {"claimed", "checkout"}:
-                    logger.success("Checkout security check solved into {} - {}", outcome, url)
+                if outcome == "claimed":
                     return True
-                logger.warning(
-                    "Checkout security check cleared into an indeterminate state - {}", url
-                )
+                if outcome == "checkout" and last_solve_clean:
+                    logger.success("Checkout security check cleared after a successful solve - {}", url)
+                    return True
+                logger.warning("Checkout security check disappeared without a successful solve; claim remains unconfirmed - {}",url)
                 return False
 
-            outcome = await self._observe_checkout_outcome(
-                page, url, timeout_ms=10000, order_submitted=order_submitted
-            )
-            logger.debug(
-                f"Checkout security check follow-up outcome after attempt {attempt}: {outcome} | {url=}"
-            )
+            outcome = await self._observe_checkout_outcome(page, url, timeout_ms=10000, order_submitted=order_submitted)
+            logger.debug(f"Checkout security check follow-up outcome after attempt {attempt}: {outcome} | {url=}")
             if outcome == "claimed":
-                logger.success(f"Checkout security check resolved into claimed state - {url=}")
                 return True
-            if outcome == "checkout":
-                logger.success(f"Checkout security check cleared back to checkout - {url=}")
+            if outcome == "checkout" and last_solve_clean:
                 return True
+            if consecutive_failures >= failure_limit:
+                logger.warning("Checkout security check gave up after {} consecutive solver failures - {}",consecutive_failures,url)
+                with suppress(Exception):
+                    await self._capture_purchase_debug(page, "checkout_security_check_unresolved", url)
+                return False
 
         logger.warning(f"Checkout security check remained visible after timeout - {url=}")
-        await self._capture_purchase_debug(page, "checkout_security_check_unresolved", url)
+        with suppress(Exception):
+            await self._capture_purchase_debug(page, "checkout_security_check_unresolved", url)
         return False
 
     async def _probe_checkout_challenge(self, page: Page, agent: AgentV, url: str) -> bool:
@@ -2392,6 +2363,28 @@ class EpicGames:
 
         return "checkout" if checkout_visible else "pending"
 
+    async def _recover_after_checkout_error(
+        self, page: Page, promotion: PromotionGame, url: str, *,
+        allow_finalize: bool = True, order_submitted: bool = False,
+    ) -> bool:
+        """Best-effort recovery without letting a dead browser abort the game loop."""
+        with suppress(Exception):
+            await self._capture_purchase_debug(page, "instant_checkout_warning", url)
+        try:
+            with suppress(Exception):
+                logger.debug(f"Instant checkout fallback | current_url={page.url}")
+            await self._handle_device_not_supported_modal(page, url, timeout_ms=5000)
+            if await self._is_claimed_state(page, url, order_submitted=order_submitted):
+                logger.success(f"🎉 Instant checkout recovered into claimed state - {url=}")
+                return True
+            if not allow_finalize:
+                return False
+            return await self._finalize_unconfirmed_checkout(page, promotion)
+        except (EpicFreeGameRateLimitError, EpicUnsafeCheckoutError):
+            raise
+        except Exception as recovery_err:
+            logger.warning("Instant checkout recovery abandoned after a browser error: {} - {}",recovery_err,url)
+            return False
     async def _handle_instant_checkout(
         self,
         page: Page,
@@ -2587,17 +2580,10 @@ class EpicGames:
             raise
         except Exception as err:
             logger.warning(f"Instant checkout warning: {err}")
-            await self._capture_purchase_debug(page, "instant_checkout_warning", url)
-            with suppress(Exception):
-                logger.debug(f"Instant checkout fallback | current_url={page.url}")
-            await self._handle_device_not_supported_modal(page, url, timeout_ms=5000)
-            if await self._is_claimed_state(page, url, order_submitted=order_submitted):
-                logger.success(f"🎉 Instant checkout recovered into claimed state - {url=}")
-                return True
-
-            if not allow_finalize:
-                return False
-            return await self._finalize_unconfirmed_checkout(page, promotion)
+            return await self._recover_after_checkout_error(
+                page, promotion, url, allow_finalize=allow_finalize,
+                order_submitted=order_submitted,
+            )
         finally:
             detach_agent_listener(page, agent)
 

@@ -8,7 +8,9 @@
 import asyncio
 import json
 import os
+import re
 import time
+from urllib.parse import urlsplit
 from contextlib import suppress
 
 os.environ.setdefault("MPLBACKEND", "Agg")
@@ -27,6 +29,7 @@ from settings import SCREENSHOTS_DIR, settings
 
 URL_CLAIM = "https://store.epicgames.com/en-US/free-games"
 URL_ORDER_HISTORY = "https://www.epicgames.com/account/v2/payment/ajaxGetOrderHistory"
+ORDER_HISTORY_PATH = "/account/v2/payment/ajaxGetOrderHistory"
 # 商店「Sign in」按钮实际跳转的 SSO 端点；全新 profile 下商店页可能整页未渲染，
 # 无法点按钮时直接访问它，客户端 ID 取自该按钮链接。
 URL_STORE_SSO = (
@@ -781,17 +784,42 @@ class EpicAuthorization:
                 )
             return None
 
+    async def _fetch_order_history_payload(self) -> dict:
+        """Load order history after completing any required Epic account handoff."""
+        await self.page.goto(URL_ORDER_HISTORY, wait_until="domcontentloaded", timeout=15000)
+        current = urlsplit(self.page.url)
+        if current.hostname == "www.epicgames.com" and current.path == "/id/login":
+            await self.page.wait_for_function(
+                """() => location.pathname === '/id/login/switch-account'
+                    || location.pathname === '/account/v2/payment/ajaxGetOrderHistory'""",
+                timeout=10000,
+            )
+            current = urlsplit(self.page.url)
+        if current.hostname == "www.epicgames.com" and current.path == "/id/login/switch-account":
+            cards = self.page.locator('[role="button"][id^="account-"]')
+            await cards.first.wait_for(state="visible", timeout=10000)
+            if not await self._select_store_sign_in_account():
+                raise RuntimeError("Epic saved-account chooser exposed no selectable account")
+            await self.page.wait_for_function(
+                """() => ['www.epicgames.com', 'accounts.epicgames.com'].includes(location.hostname)
+                    && location.pathname === '/account/v2/payment/ajaxGetOrderHistory'""",
+                timeout=15000,
+            )
+        current = urlsplit(self.page.url)
+        if current.hostname not in {"www.epicgames.com", "accounts.epicgames.com"} or current.path != ORDER_HISTORY_PATH:
+            raise RuntimeError(
+                "Epic order history redirected to an unexpected page "
+                f"(host={current.hostname!r}, path={current.path!r})"
+            )
+        text_content = await self.page.locator("pre").first.text_content(timeout=5000)
+        data = json.loads(text_content or "")
+        if not isinstance(data, dict) or not isinstance(data.get("orders"), list):
+            raise ValueError("Epic order history returned an invalid response")
+        return data
+
     async def _has_account_session(self) -> bool:
         try:
-            await self.page.goto(URL_ORDER_HISTORY, wait_until="domcontentloaded", timeout=15000)
-            text_content = ""
-            with suppress(Exception):
-                text_content = await self.page.text_content("//pre", timeout=5000) or ""
-            if not text_content:
-                text_content = await self.page.locator("body").inner_text(timeout=5000)
-            data = json.loads(text_content or "{}")
-            if not isinstance(data.get("orders"), list):
-                raise RuntimeError("Epic order history payload did not contain an orders list")
+            await self._fetch_order_history_payload()
             logger.success("Epic account session verified via order history endpoint")
             return True
         except Exception as err:
@@ -822,34 +850,48 @@ class EpicAuthorization:
         logger.warning("Epic Store sign-in hand-off timed out | current_url='{}'", self.page.url)
         return False
 
-    async def _select_store_sign_in_account(self) -> bool:
-        """在 switch-account 页点选已记录账号；该页渲染较慢，先等账号行出现。"""
-        rows = self.page.get_by_role("button").filter(has_text="@")
-        try:
-            for _ in range(20):
-                if await rows.count():
-                    break
-                await self.page.wait_for_timeout(1000)
-            count = await rows.count()
-            if count == 0:
-                logger.warning("Store sign-in chooser exposed no account row")
-                return False
-            if count > 1:
-                full_email = (settings.EPIC_EMAIL or "").strip()
-                domain = full_email.rsplit("@", 1)[-1].strip() if "@" in full_email else ""
-                for candidate_filter in (full_email, domain):
-                    if not candidate_filter:
-                        continue
-                    narrowed = rows.filter(has_text=candidate_filter)
-                    if await narrowed.count() >= 1:
-                        rows = narrowed
-                        break
-            await rows.first.click(timeout=10000, no_wait_after=True)
-            logger.info("Selected the remembered account on the store sign-in chooser")
-            return True
-        except PlaywrightError as err:
-            logger.warning("Failed to select the Epic account on the sign-in chooser: {!r}", err)
+    @staticmethod
+    def _account_hint_matches(label: str, email: str) -> bool:
+        expected_local, separator, expected_domain = email.casefold().rpartition("@")
+        if not separator:
             return False
+        for local, domain in re.findall(r"([^\s@]+)@([^\s@]+)", label.casefold()):
+            if domain.rstrip(".,;:)>]") != expected_domain:
+                continue
+            local = local.lstrip("(<[").replace("...", "*")
+            parts = re.split(r"[*\u2022\u2026\u25cf]+", local)
+            if not any(parts):
+                continue
+            pattern = ".*".join(re.escape(part) for part in parts)
+            if re.fullmatch(pattern, expected_local):
+                return True
+        return False
+
+    async def _select_store_sign_in_account(self) -> bool:
+        """Select only the one visible saved account matching the active email."""
+        rows = self.page.locator('[role="button"][id^="account-"]')
+        for _ in range(20):
+            if await rows.count():
+                break
+            await self.page.wait_for_timeout(1000)
+        cards = await rows.all()
+        if not cards:
+            logger.warning("Store sign-in chooser exposed no account row")
+            return False
+        matching = []
+        for card in cards:
+            if await card.is_visible() and self._account_hint_matches(
+                await card.inner_text(timeout=1000), settings.EPIC_EMAIL
+            ):
+                matching.append(card)
+        if len(matching) != 1:
+            raise EpicManualActionRequiredError(
+                "Epic saved-account chooser does not uniquely match the configured email. "
+                "Select the intended account manually; no other account will be chosen."
+            )
+        await matching[0].click(timeout=10000, no_wait_after=True)
+        logger.info("Selected the configured account on the store sign-in chooser")
+        return True
 
     async def _ensure_store_session_ready(self, timeout_seconds: int = 45) -> None:
         deadline = time.monotonic() + timeout_seconds

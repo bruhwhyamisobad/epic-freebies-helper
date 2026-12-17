@@ -692,3 +692,144 @@ def test_phantom_checkout_security_check_clears_when_submit_visible_without_chal
     monkeypatch.setattr(EpicGames, "_any_challenge_view_visible", staticmethod(no_challenge_view))
 
     assert asyncio.run(EpicGames._is_checkout_security_check_visible(page)) is False
+
+
+def test_checkout_captcha_failure_and_vanished_dialog_is_not_success(monkeypatch):
+    page = FakePage()
+    game = EpicGames(page)
+    states = iter([True, True, False])
+
+    async def security_visible(*args, **kwargs):
+        return next(states)
+
+    async def not_claimed(*args, **kwargs):
+        return False
+
+    async def checkout_outcome(*args, **kwargs):
+        return "checkout"
+
+    async def failed_solver(*args, **kwargs):
+        return epic_games_service.ChallengeSignal.FAILURE
+
+    async def noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(game, "_raise_if_free_game_rate_limited", noop)
+    monkeypatch.setattr(game, "_is_checkout_security_check_visible", security_visible)
+    monkeypatch.setattr(game, "_is_claimed_state", not_claimed)
+    monkeypatch.setattr(game, "_observe_checkout_outcome", checkout_outcome)
+    monkeypatch.setattr(game, "_wait_for_challenge_or_claim", failed_solver)
+    monkeypatch.setattr(game, "_capture_purchase_debug", noop)
+    result = asyncio.run(game._resolve_checkout_security_check(page, object(), "https://example.test/game", max_wait_ms=5000))
+    assert result is False
+
+
+def test_successful_checkout_captcha_can_clear_back_to_checkout(monkeypatch):
+    page = FakePage()
+    game = EpicGames(page)
+    states = iter([True, True, False])
+
+    async def security_visible(*args, **kwargs):
+        return next(states)
+
+    async def not_claimed(*args, **kwargs):
+        return False
+
+    async def checkout_outcome(*args, **kwargs):
+        return "checkout"
+
+    async def successful_solver(*args, **kwargs):
+        return epic_games_service.ChallengeSignal.SUCCESS
+
+    async def noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(game, "_raise_if_free_game_rate_limited", noop)
+    monkeypatch.setattr(game, "_is_checkout_security_check_visible", security_visible)
+    monkeypatch.setattr(game, "_is_claimed_state", not_claimed)
+    monkeypatch.setattr(game, "_observe_checkout_outcome", checkout_outcome)
+    monkeypatch.setattr(game, "_wait_for_challenge_or_claim", successful_solver)
+    monkeypatch.setattr(game, "_capture_purchase_debug", noop)
+    result = asyncio.run(game._resolve_checkout_security_check(page, object(), "https://example.test/game", max_wait_ms=5000))
+    assert result is True
+
+
+def test_checkout_solver_independent_claim_confirmation_remains_success(monkeypatch):
+    page = FakePage()
+    game = EpicGames(page)
+
+    async def security_visible(*args, **kwargs):
+        return True
+
+    async def not_claimed(*args, **kwargs):
+        return False
+
+    async def claim_confirmed(*args, **kwargs):
+        return None
+
+    async def noop(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(game, "_raise_if_free_game_rate_limited", noop)
+    monkeypatch.setattr(game, "_is_checkout_security_check_visible", security_visible)
+    monkeypatch.setattr(game, "_is_claimed_state", not_claimed)
+    monkeypatch.setattr(game, "_wait_for_challenge_or_claim", claim_confirmed)
+    monkeypatch.setattr(game, "_capture_purchase_debug", noop)
+    result = asyncio.run(game._resolve_checkout_security_check(page, object(), "https://example.test/game", max_wait_ms=5000))
+    assert result is True
+
+
+class CheckoutRecoveryFake:
+    def __init__(self, *, capture_fails=False, modal_fails=False, claimed=False, claimed_fails=False, finalize_fails=False):
+        self.capture_fails = capture_fails
+        self.modal_fails = modal_fails
+        self.claimed = claimed
+        self.claimed_fails = claimed_fails
+        self.finalize_fails = finalize_fails
+        self.finalize_calls = 0
+
+    async def _capture_purchase_debug(self, *args, **kwargs):
+        if self.capture_fails:
+            raise RuntimeError("browser disconnected")
+
+    async def _handle_device_not_supported_modal(self, *args, **kwargs):
+        if self.modal_fails:
+            raise RuntimeError("browser disconnected")
+
+    async def _is_claimed_state(self, *args, **kwargs):
+        if self.claimed_fails:
+            raise RuntimeError("browser disconnected")
+        return self.claimed
+
+    async def _finalize_unconfirmed_checkout(self, *args, **kwargs):
+        self.finalize_calls += 1
+        if self.finalize_fails:
+            raise RuntimeError("browser disconnected")
+        return True
+
+
+def test_checkout_recovery_uses_independent_claim_check_after_capture_failure():
+    fake = CheckoutRecoveryFake(capture_fails=True, claimed=True)
+    result = asyncio.run(EpicGames._recover_after_checkout_error(fake, FakePage(), SimpleNamespace(url="https://example.test/game"), "https://example.test/game", order_submitted=True))
+    assert result is True
+    assert fake.finalize_calls == 0
+
+
+def test_checkout_recovery_contains_browser_disconnect_from_modal():
+    fake = CheckoutRecoveryFake(modal_fails=True)
+    result = asyncio.run(EpicGames._recover_after_checkout_error(fake, FakePage(), SimpleNamespace(url="https://example.test/game"), "https://example.test/game"))
+    assert result is False
+
+
+def test_checkout_recovery_contains_finalize_browser_disconnect():
+    fake = CheckoutRecoveryFake(finalize_fails=True)
+    result = asyncio.run(EpicGames._recover_after_checkout_error(fake, FakePage(), SimpleNamespace(url="https://example.test/game"), "https://example.test/game"))
+    assert result is False
+    assert fake.finalize_calls == 1
+
+
+def test_checkout_recovery_does_not_finalize_when_disallowed():
+    fake = CheckoutRecoveryFake()
+    result = asyncio.run(EpicGames._recover_after_checkout_error(fake, FakePage(), SimpleNamespace(url="https://example.test/game"), "https://example.test/game", allow_finalize=False))
+    assert result is False
+    assert fake.finalize_calls == 0

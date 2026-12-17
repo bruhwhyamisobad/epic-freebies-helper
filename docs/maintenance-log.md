@@ -1607,3 +1607,33 @@
 - 根因判断：移动端服务直接读取进程环境，应用的 `.env` 设置加载不会导出这两个开关；商店安装支持地区也不能直接用于判断具体商品的领取资格。
 - 改动文件：`README.md`、`README.en.md`、`.env.example`、`docs/maintenance-log.md`。
 - 处理结果：说明 Actions Variables 和本地进程环境的设置方式，以及两个开关默认关闭、不同平台需分别领取。iOS 地区说明改为引用 Epic 官方页面，建议用户先核实自己账号的领取资格。只改文档和配置注释，未改变运行逻辑；静态核对配置名及命令，未执行领取或测试。
+
+
+### 2026-12-16 收紧 checkout 验证、Epic 账号选择与常驻调度恢复
+
+- 现象：
+  - checkout hCaptcha 求解失败后，如果挑战弹窗随后消失，旧逻辑仍可能仅凭页面回到 checkout 就把安全校验判为成功。
+  - 订单历史接口在登录态过期时可能跳转到 Epic 登录或账号选择页；原逻辑只解析页面内容，没有完成账号交接或验证最终页面。
+  - 保存账号列表中存在多个账号时，旧逻辑可能在邮箱或域名筛选后仍点击第一项，存在领取到错误账号的风险。
+  - Docker 常驻调度模式的首次领取如果临时失败，会在 APScheduler 启动前直接退出，后续计划任务无法重试。
+  - 浏览器驱动已经断开时，checkout 异常处理中的截图、弹窗处理、领取状态检查或最终复核还可能再次抛错，放大成整轮任务失败。
+- 根因判断：
+  - checkout 安全校验没有把 solver 的明确成功信号与弹窗消失绑定。
+  - 账号选择缺少对遮罩邮箱的精确匹配和唯一候选约束；订单历史探针也没有限制最终 host/path。
+  - `deploy()` 将首次执行放在 scheduler 初始化之前且未区分常驻部署与 one-shot 运行。
+  - checkout 异常恢复流程未隔离浏览器断开后可能出现的二次异常。
+- 改动文件：
+  - `app/services/epic_games_service.py`
+  - `app/services/epic_authorization_service.py`
+  - `app/deploy.py`
+  - `tests/test_checkout_state_machine.py`
+  - `tests/test_order_history.py`
+  - `tests/test_deploy_scheduler.py`
+  - `docs/maintenance-log.md`
+- 处理结果：
+  - checkout 安全校验只有在 hCaptcha solver 明确返回成功，或订单状态被独立确认已领取时才会接受清除结果；连续三次求解失败会提前放弃当前游戏，不再把失败误报成通过。
+  - 保存账号选择支持常见遮罩邮箱格式，但只在恰好一个可见账号匹配当前活动账号邮箱时点击；无法唯一匹配时要求人工处理，不再回退点击第一项。全遮罩本地部分不会被当作匹配证据。
+  - 认证服务和领取服务复用同一订单历史探针，完成 `/id/login` 与 `/id/login/switch-account` 交接，并校验最终 Epic host、固定订单历史路径以及 JSON `orders` 列表。
+  - checkout 异常恢复将截图和二次页面操作改为 best-effort；浏览器断开时返回当前游戏失败，不再中断后续处理。同时继续传播 Epic 速率限制和不安全 checkout 异常，保留原有零金额与购物车保护。
+  - APScheduler 启用时，即时首次领取失败只记录错误并继续启动计划任务；禁用 scheduler 的 one-shot 运行仍抛出异常，GitHub Actions 不会把失败任务报告成成功。
+  - 根据仓库规则，本次未执行测试；PR 自动检查将负责运行项目已有的测试和 lint 工作流。

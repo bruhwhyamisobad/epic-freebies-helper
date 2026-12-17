@@ -332,8 +332,17 @@ async def deploy():
         logger.error(configuration_error)
         raise RuntimeError(configuration_error)
 
-    # Execute an immediate collection task (single- or multi-account)
-    await _run_accounts(headless=headless)
+    # A failed initial run must not prevent a long-running Docker deployment
+    # from starting APScheduler. One-shot runs still fail normally.
+    try:
+        await _run_accounts(headless=headless)
+    except Exception as err:
+        if not settings.ENABLE_APSCHEDULER:
+            raise
+        logger.error(
+            "Initial collection failed; APScheduler will retry at the next scheduled run | err={!r}",
+            err,
+        )
 
     # Skip scheduler setup if disabled in configuration
     if not settings.ENABLE_APSCHEDULER:
