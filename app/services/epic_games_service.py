@@ -1841,7 +1841,9 @@ class EpicGames:
                 )
                 return False
 
-            outcome = await self._observe_checkout_outcome(page, url, timeout_ms=10000)
+            outcome = await self._observe_checkout_outcome(
+                page, url, timeout_ms=10000, order_submitted=order_submitted
+            )
             logger.debug(
                 f"Checkout security check follow-up outcome after attempt {attempt}: {outcome} | {url=}"
             )
