@@ -7,7 +7,8 @@ from utils import redact_sensitive_text
 
 
 _SECRET_URL_PARAM = re.compile(
-    r"""([?&#;][\w.-]*(?:token|session|code|key|ticket|auth|sid|state|signature|nonce|email)[\w.-]*=)[^&#"'\s<>]*""",
+    r"""([?&#;][\w.-]*(?:token|session|code|key|ticket|auth|sid|state|"""
+    r"""signature|nonce|email)[\w.-]*=)[^&#"'\s<>]*""",
     re.IGNORECASE,
 )
 _EMAIL = re.compile(r"[\w.+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
