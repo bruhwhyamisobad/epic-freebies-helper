@@ -81,7 +81,7 @@ When `LLM_PROVIDER=gemini`, you must fill `GEMINI_API_KEY`; there is no need to 
 | `LLM_PROVIDER` | Recommended value: `gemini` |
 | `GEMINI_API_KEY` | Gemini API key |
 | `GEMINI_BASE_URL` | Leave empty to use the official default endpoint |
-| `GEMINI_MODEL` | Optional, defaults to `gemini-2.5-pro` |
+| `GEMINI_MODEL` | Optional, defaults to `gemini-3.8-flash` |
 
 If you use a Gemini-compatible relay such as AiHubMix:
 
@@ -92,7 +92,7 @@ When `LLM_PROVIDER=gemini`, you must fill `GEMINI_API_KEY`; there is no need to 
 | `LLM_PROVIDER` | Recommended value: `gemini` |
 | `GEMINI_API_KEY` | AiHubMix key |
 | `GEMINI_BASE_URL` | For example `https://aihubmix.com` |
-| `GEMINI_MODEL` | Optional, defaults to `gemini-2.5-pro` |
+| `GEMINI_MODEL` | Optional, defaults to `gemini-3.8-flash` |
 
 If you use GLM:
 

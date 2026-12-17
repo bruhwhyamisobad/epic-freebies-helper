@@ -169,7 +169,7 @@ If you use the `official Gemini API`, use this set:
 | `LLM_PROVIDER` | gemini |
 | `GEMINI_API_KEY` | Your Gemini API key |
 | `GEMINI_BASE_URL` | leave empty |
-| `GEMINI_MODEL` | gemini-2.5-pro |
+| `GEMINI_MODEL` | gemini-3.8-flash |
 
 If you use a Gemini-compatible relay such as `AiHubMix`, use this set:
 
@@ -178,7 +178,7 @@ If you use a Gemini-compatible relay such as `AiHubMix`, use this set:
 | `LLM_PROVIDER` | gemini |
 | `GEMINI_API_KEY` | Your AiHubMix key |
 | `GEMINI_BASE_URL` | https://aihubmix.com |
-| `GEMINI_MODEL` | gemini-2.5-pro |
+| `GEMINI_MODEL` | gemini-3.8-flash |
 
 Notes:
 
@@ -189,7 +189,7 @@ Notes:
 - When you use the `official Gemini API`, leave `GEMINI_BASE_URL` empty so the SDK uses Google's default endpoint.
 - Only set `GEMINI_BASE_URL` when you use `AiHubMix` or another Gemini-compatible relay.
 - For `GLM`, `glm-4.6v` is the recommended starting value; `glm-4.6v-flash` can fail during peak traffic.
-- For `Gemini` / `AiHubMix`, `GEMINI_MODEL=gemini-2.5-pro` is the recommended starting value.
+- For `Gemini` / `AiHubMix`, `GEMINI_MODEL=gemini-3.8-flash` is the recommended starting value.
 - If `CHALLENGE_CLASSIFIER_MODEL`, `IMAGE_CLASSIFIER_MODEL`, `SPATIAL_POINT_REASONER_MODEL`, and `SPATIAL_PATH_REASONER_MODEL` are left empty, they automatically follow the active provider default, meaning `GLM_MODEL` or `GEMINI_MODEL`.
 - If you do not want to split models by task yet, leave all four override fields empty.
 - The `GLM` path does not require an extra `GEMINI_API_KEY`.
@@ -198,10 +198,10 @@ If you do want to override those four model fields explicitly, use values like t
 
 | Setting | GLM example | Gemini / AiHubMix example |
 | --- | --- | --- |
-| `CHALLENGE_CLASSIFIER_MODEL` | empty or `glm-4.6v` | empty or `gemini-2.5-pro` |
-| `IMAGE_CLASSIFIER_MODEL` | empty or `glm-4.6v` | empty or `gemini-2.5-pro` |
-| `SPATIAL_POINT_REASONER_MODEL` | empty or `glm-4.6v` | empty or `gemini-2.5-pro` |
-| `SPATIAL_PATH_REASONER_MODEL` | empty or `glm-4.6v` | empty or `gemini-2.5-pro` |
+| `CHALLENGE_CLASSIFIER_MODEL` | empty or `glm-4.6v` | empty or `gemini-3.8-flash` |
+| `IMAGE_CLASSIFIER_MODEL` | empty or `glm-4.6v` | empty or `gemini-3.8-flash` |
+| `SPATIAL_POINT_REASONER_MODEL` | empty or `glm-4.6v` | empty or `gemini-3.8-flash` |
+| `SPATIAL_PATH_REASONER_MODEL` | empty or `glm-4.6v` | empty or `gemini-3.8-flash` |
 
 ### Multi-account support (optional)
 
@@ -425,7 +425,7 @@ For the official Gemini API, set:
 LLM_PROVIDER=gemini
 GEMINI_API_KEY=your_gemini_key
 GEMINI_BASE_URL=
-GEMINI_MODEL=gemini-2.5-pro
+GEMINI_MODEL=gemini-3.8-flash
 ```
 
 For AiHubMix, set `GEMINI_BASE_URL=https://aihubmix.com`.

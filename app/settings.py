@@ -67,7 +67,7 @@ class EpicSettings(AgentConfig):
         default="", description="Optional Gemini-compatible base URL override"
     )
 
-    GEMINI_MODEL: str = Field(default="gemini-2.5-pro", description="Gemini default model")
+    GEMINI_MODEL: str = Field(default="gemini-3.8-flash", description="Current GA multimodal Gemini default model")
 
     LLM_PROVIDER: str = Field(default="", description="Supported values: gemini, glm")
 

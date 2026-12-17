@@ -51,3 +51,27 @@ def test_browser_video_recording_is_disabled_by_default(monkeypatch):
     cfg = EpicSettings(_env_file=None)
 
     assert cfg.RECORD_VIDEO is False
+
+
+
+def test_gemini_provider_defaults_to_current_ga_multimodal_model(monkeypatch):
+    monkeypatch.setenv("LLM_PROVIDER", "gemini")
+    for name in (
+        "GLM_API_KEY",
+        "GEMINI_API_KEY",
+        "GEMINI_MODEL",
+        "CHALLENGE_CLASSIFIER_MODEL",
+        "IMAGE_CLASSIFIER_MODEL",
+        "SPATIAL_POINT_REASONER_MODEL",
+        "SPATIAL_PATH_REASONER_MODEL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+    cfg = EpicSettings(_env_file=None)
+
+    assert cfg.LLM_PROVIDER == "gemini"
+    assert cfg.GEMINI_MODEL == "gemini-3.8-flash"
+    assert cfg.CHALLENGE_CLASSIFIER_MODEL == "gemini-3.8-flash"
+    assert cfg.IMAGE_CLASSIFIER_MODEL == "gemini-3.8-flash"
+    assert cfg.SPATIAL_POINT_REASONER_MODEL == "gemini-3.8-flash"
+    assert cfg.SPATIAL_PATH_REASONER_MODEL == "gemini-3.8-flash"
