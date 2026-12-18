@@ -457,6 +457,18 @@ class EpicAuthorization:
                         self._ensure_login_captcha_budget()
                     continue
 
+                if signal is None:
+                    budget.record(None, challenge_gone=True)
+                    if (
+                        not self._login_error_signal.empty()
+                        or not self._is_login_success_signal.empty()
+                        or await first_shown(
+                            self.page, ("#password",), editable=True
+                        ) is not None
+                    ):
+                        return
+                    continue
+
                 if signal is not ChallengeSignal.SUCCESS:
                     challenge_gone = not await self._has_visible_hcaptcha()
                     outcome = budget.record(signal, challenge_gone=challenge_gone)

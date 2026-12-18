@@ -343,3 +343,38 @@ def test_visible_mfa_captcha_is_not_treated_as_login_progress(monkeypatch):
         )
 
     assert progress_checks == [False, False, False]
+
+
+def test_email_step_progress_cancellation_is_neutral_even_if_frame_remains_visible(monkeypatch):
+    page = FakePage()
+    authorization = EpicAuthorization(page)
+
+    async def captcha_is_visible():
+        return True
+
+    async def cancel_after_epic_progress(
+        _agent,
+        *,
+        context,
+        timeout_seconds,
+        progressed,
+        challenge_visible,
+    ):
+        authorization._is_login_success_signal.put_nowait({"accountId": "test"})
+        assert await progressed()
+        assert await challenge_visible()
+        return None
+
+    monkeypatch.setattr(authorization, "_has_visible_hcaptcha", captcha_is_visible)
+    monkeypatch.setattr(
+        auth_module,
+        "wait_for_challenge_signal_or_progress",
+        cancel_after_epic_progress,
+    )
+
+    asyncio.run(
+        authorization._wait_for_password_or_challenge(object(), timeout_seconds=2)
+    )
+
+    assert authorization._login_captcha_budget.total_rounds == 1
+    assert authorization._login_captcha_budget.consecutive_failures == 0
