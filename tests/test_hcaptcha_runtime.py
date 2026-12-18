@@ -15,7 +15,8 @@ from services.epic_games_service import EpicGames
 
 def test_detach_agent_listener_removes_only_the_agent_response_handler():
     calls = []
-    handler = lambda _response: None
+    def handler(_response):
+        return None
 
     class Page:
         def remove_listener(self, event, callback):

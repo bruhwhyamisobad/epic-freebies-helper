@@ -1,5 +1,4 @@
 import asyncio
-from types import SimpleNamespace
 
 import services.epic_games_service as service
 from services.epic_games_service import EpicAgent, EpicGames, PromotionGame
