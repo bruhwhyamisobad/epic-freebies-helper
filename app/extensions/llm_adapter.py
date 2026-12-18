@@ -146,6 +146,24 @@ def _guess_mime_type(file: Any) -> str:
     return guessed or "image/png"
 
 
+def _strip_reasoning(text: str) -> str:
+    """Remove inline GLM reasoning blocks before parsing the visible response."""
+    reasoning_tags = r"think|thinking|reasoning|analysis"
+    without_closed_blocks = re.sub(
+        rf"<({reasoning_tags})\b[^>]*>.*?</\1\s*>",
+        "",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    without_unclosed_tail = re.sub(
+        rf"<(?:{reasoning_tags})\b[^>]*>[\s\S]*$",
+        "",
+        without_closed_blocks,
+        flags=re.IGNORECASE,
+    )
+    return without_unclosed_tail.strip()
+
+
 def _extract_json_payload(text: str) -> dict[str, Any]:
     stripped = text.strip()
     if stripped.startswith("```"):
@@ -1124,6 +1142,21 @@ class _GLMAsyncModels:
         if system_instruction:
             system_messages.append(str(system_instruction))
 
+        response_schema = getattr(config, "response_schema", None)
+        if isinstance(response_schema, type) and issubclass(response_schema, BaseModel):
+            schema_json = json.dumps(
+                response_schema.model_json_schema(),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            system_messages.append(
+                "Return exactly one JSON object that conforms to the complete schema below. "
+                "Use the exact property names and types, include every required field, and do "
+                "not add fields that are not allowed by the schema. Do not include Markdown "
+                "fences or explanatory text. JSON Schema:\n"
+                + schema_json
+            )
+
         for content in _ensure_list(contents):
             role = getattr(content, "role", None) or "user"
             items = []
@@ -1180,14 +1213,14 @@ class _GLMAsyncModels:
         content = message.get("content")
 
         if isinstance(content, str):
-            return content.strip()
+            return _strip_reasoning(content)
 
         if isinstance(content, list):
             parts = []
             for item in content:
                 if isinstance(item, dict) and item.get("type") == "text":
                     parts.append(item.get("text", ""))
-            return "\n".join(parts).strip()
+            return _strip_reasoning("\n".join(parts))
 
         raise ValueError("GLM response content is empty")
 

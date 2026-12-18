@@ -302,3 +302,44 @@ def test_readonly_email_with_visible_password_uses_password_step(monkeypatch):
 
     assert page.filled == {"#password": "test-password"}
     assert page.continue_clicks == 0
+
+
+
+def test_visible_mfa_captcha_is_not_treated_as_login_progress(monkeypatch):
+    page = FakePage(url="https://www.epicgames.com/id/login/mfa?lang=en-US")
+    authorization = EpicAuthorization(page)
+    authorization._totp_attempts = 1
+    progress_checks = []
+
+    async def captcha_is_visible():
+        return True
+
+    async def fail_after_checking_progress(
+        _agent,
+        *,
+        context,
+        timeout_seconds,
+        progressed,
+        challenge_visible,
+    ):
+        progress_checks.append(await progressed())
+        assert await challenge_visible()
+        raise auth_module.PlaywrightTimeoutError("test CAPTCHA wait timeout")
+
+    monkeypatch.setattr(authorization, "_has_visible_hcaptcha", captcha_is_visible)
+    monkeypatch.setattr(
+        auth_module,
+        "wait_for_challenge_signal_or_progress",
+        fail_after_checking_progress,
+    )
+
+    with pytest.raises(auth_module.PlaywrightTimeoutError, match="3 consecutive unsuccessful"):
+        asyncio.run(
+            authorization._await_login_outcome(
+                "https://www.epicgames.com/id/login?lang=en-US",
+                object(),
+                timeout_seconds=5,
+            )
+        )
+
+    assert progress_checks == [False, False, False]

@@ -5,12 +5,14 @@ from hcaptcha_challenger.models import ChallengeSignal
 from types import SimpleNamespace
 
 import services.epic_games_service as service
+import extensions.hcaptcha_runtime as hcaptcha_runtime
 from extensions.hcaptcha_runtime import (
     LoginCaptchaBudget,
     detach_agent_listener,
     enable_thinking,
     prepare_challenge_agent,
     reset_solver_queues,
+    wait_for_challenge_signal_or_progress,
 )
 from services.epic_games_service import EpicGames
 
@@ -181,3 +183,121 @@ def test_enable_thinking_registers_unknown_gemini_three_models_idempotently():
         assert model in THINKING_LEVEL_MODELS
     finally:
         THINKING_LEVEL_MODELS[:] = original
+
+
+
+def test_login_captcha_wait_cancels_solver_when_epic_reports_progress(monkeypatch):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def wait_forever(*_args, **_kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    async def progressed():
+        await started.wait()
+        return True
+
+    async def challenge_visible():
+        return True
+
+    monkeypatch.setattr(hcaptcha_runtime, "wait_for_challenge_signal", wait_forever)
+
+    result = asyncio.run(
+        wait_for_challenge_signal_or_progress(
+            object(),
+            context="login-progress-test",
+            timeout_seconds=30,
+            progressed=progressed,
+            challenge_visible=challenge_visible,
+            poll_interval_seconds=0.001,
+        )
+    )
+
+    assert result is None
+    assert started.is_set()
+    assert cancelled.is_set()
+
+
+def test_login_captcha_wait_cancels_after_challenge_is_stably_hidden(monkeypatch):
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def wait_forever(*_args, **_kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.set()
+
+    async def progressed():
+        return False
+
+    async def challenge_visible():
+        return False
+
+    monkeypatch.setattr(hcaptcha_runtime, "wait_for_challenge_signal", wait_forever)
+
+    result = asyncio.run(
+        wait_for_challenge_signal_or_progress(
+            object(),
+            context="hidden-challenge-test",
+            timeout_seconds=30,
+            progressed=progressed,
+            challenge_visible=challenge_visible,
+            poll_interval_seconds=0.001,
+            stable_gone_seconds=0.005,
+        )
+    )
+
+    assert result is None
+    assert started.is_set()
+    assert cancelled.is_set()
+
+
+def test_login_captcha_wait_does_not_cancel_on_transient_iframe_blink(monkeypatch):
+    cancelled = asyncio.Event()
+    solved = asyncio.Event()
+    visibility_checks = 0
+
+    async def solve_after_iframe_returns(*_args, **_kwargs):
+        try:
+            await solved.wait()
+            return ChallengeSignal.SUCCESS
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    async def progressed():
+        return False
+
+    async def challenge_visible():
+        nonlocal visibility_checks
+        visibility_checks += 1
+        if visibility_checks == 1:
+            return False
+        solved.set()
+        return True
+
+    monkeypatch.setattr(
+        hcaptcha_runtime, "wait_for_challenge_signal", solve_after_iframe_returns
+    )
+
+    result = asyncio.run(
+        wait_for_challenge_signal_or_progress(
+            object(),
+            context="iframe-blink-test",
+            timeout_seconds=30,
+            progressed=progressed,
+            challenge_visible=challenge_visible,
+            poll_interval_seconds=0.001,
+            stable_gone_seconds=0.02,
+        )
+    )
+
+    assert result is ChallengeSignal.SUCCESS
+    assert visibility_checks >= 2
+    assert not cancelled.is_set()

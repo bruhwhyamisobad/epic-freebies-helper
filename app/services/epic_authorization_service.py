@@ -27,6 +27,7 @@ from extensions.hcaptcha_runtime import (
     create_challenge_agent,
     detach_agent_listener,
     wait_for_challenge_signal,
+    wait_for_challenge_signal_or_progress,
 )
 from services.epic_totp_service import redact_totp_inputs, submit_totp_challenge, totp_login_enabled
 from services.playwright_visibility import first_shown, form_step, locator_is_shown, press_submit
@@ -403,6 +404,12 @@ class EpicAuthorization:
             if stale_message:
                 raise EpicLoginRefreshRequiredError(stale_message)
 
+            if (
+                not self._login_error_signal.empty()
+                or not self._is_login_success_signal.empty()
+            ):
+                return
+
             if await first_shown(self.page, ("#password",), editable=True) is not None:
                 return
 
@@ -411,14 +418,29 @@ class EpicAuthorization:
                 budget = self._login_captcha_budget
                 round_number = budget.total_rounds + 1
                 remaining = max(1.0, deadline - time.monotonic())
+                async def email_step_progressed() -> bool:
+                    if (
+                        not self._login_error_signal.empty()
+                        or not self._is_login_success_signal.empty()
+                    ):
+                        return True
+                    return (
+                        await first_shown(
+                            self.page, ("#password",), editable=True
+                        )
+                        is not None
+                    )
+
                 try:
-                    signal = await wait_for_challenge_signal(
+                    signal = await wait_for_challenge_signal_or_progress(
                         agent,
                         context=f"login_after_email:{round_number}",
                         timeout_seconds=min(
                             settings.EXECUTION_TIMEOUT + settings.RESPONSE_TIMEOUT + 5,
                             remaining,
                         ),
+                        progressed=email_step_progressed,
+                        challenge_visible=self._has_visible_hcaptcha,
                     )
                 except Exception as err:
                     stale_message = await self._stale_login_form_error()
@@ -584,6 +606,16 @@ class EpicAuthorization:
             self._mfa_code_submitted_at = time.monotonic()
             extend_deadline("totp-submit", 120)
 
+        async def login_progressed() -> bool:
+            if (
+                not self._is_login_success_signal.empty()
+                or not self._login_error_signal.empty()
+            ):
+                return True
+            if self._is_mfa_page():
+                return False
+            return "/id/login" not in self.page.url.lower()
+
         async def wait_for_mfa_captcha_settle(seconds: int = 8) -> bool:
             settle_deadline = time.monotonic() + seconds
             while time.monotonic() < settle_deadline:
@@ -671,13 +703,15 @@ class EpicAuthorization:
                 extend_deadline("captcha-visible", 180)
                 challenge_signal = None
                 try:
-                    challenge_signal = await wait_for_challenge_signal(
+                    challenge_signal = await wait_for_challenge_signal_or_progress(
                         agent,
                         context=f"login_mfa:{round_number}",
                         timeout_seconds=min(
                             settings.EXECUTION_TIMEOUT + settings.RESPONSE_TIMEOUT + 5,
                             max(1.0, deadline - time.monotonic()),
                         ),
+                        progressed=login_progressed,
+                        challenge_visible=self._has_visible_hcaptcha,
                     )
                 except Exception as err:
                     stale_message = await self._stale_login_form_error()
@@ -695,26 +729,35 @@ class EpicAuthorization:
                         self._ensure_login_captcha_budget()
                     extend_deadline("captcha-attempt", 90)
                 else:
-                    challenge_gone = not await self._has_visible_hcaptcha()
-                    outcome = captcha_budget.record(
-                        challenge_signal, challenge_gone=challenge_gone
-                    )
-                    challenge_solved = challenge_signal is ChallengeSignal.SUCCESS
-                    if challenge_solved:
-                        extend_deadline("captcha-solved", 120)
-                    elif outcome == "failed":
-                        logger.warning(
-                            "Login captcha did not succeed during authentication outcome | "
-                            "round={} | signal={} | consecutive_failures={} | current_url='{}'",
+                    if challenge_signal is None:
+                        outcome = captcha_budget.record(None, challenge_gone=True)
+                        challenge_solved = False
+                        logger.info(
+                            "Login CAPTCHA solver stopped after Epic progress | round={} | outcome={}",
                             round_number,
-                            challenge_signal.value,
-                            captcha_budget.consecutive_failures,
-                            self.page.url,
+                            outcome,
                         )
+                    else:
+                        challenge_gone = not await self._has_visible_hcaptcha()
+                        outcome = captcha_budget.record(
+                            challenge_signal, challenge_gone=challenge_gone
+                        )
+                        challenge_solved = challenge_signal is ChallengeSignal.SUCCESS
+                        if challenge_solved:
+                            extend_deadline("captcha-solved", 120)
+                        elif outcome == "failed":
+                            logger.warning(
+                                "Login captcha did not succeed during authentication outcome | "
+                                "round={} | signal={} | consecutive_failures={} | current_url='{}'",
+                                round_number,
+                                challenge_signal.value,
+                                captcha_budget.consecutive_failures,
+                                self.page.url,
+                            )
                     if captcha_budget.failure_limit_reached:
                         self._ensure_login_captcha_budget()
 
-                    if challenge_solved and self._is_mfa_page():
+                    if (challenge_solved or outcome == "gone") and self._is_mfa_page():
                         if await wait_for_mfa_captcha_settle():
                             await self.page.wait_for_timeout(500)
                             continue
@@ -1032,6 +1075,12 @@ class EpicAuthorization:
             password_input = await first_shown(self.page, ("#password",), editable=True)
 
         if password_input is None:
+            if (
+                not self._login_error_signal.empty()
+                or not self._is_login_success_signal.empty()
+            ):
+                await self._await_login_outcome(point_url, agent, timeout_seconds=25)
+                return
             raise PlaywrightTimeoutError("Timed out waiting for Epic's visible password field")
         await password_input.fill(settings.EPIC_PASSWORD.get_secret_value())
         await self._submit_login_or_accept_challenge()

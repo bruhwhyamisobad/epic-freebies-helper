@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from typing import Any
 
@@ -184,6 +185,66 @@ async def wait_for_challenge_signal(
 
     logger.info("hCaptcha challenge result | context={} | signal={}", context, signal.value)
     return signal
+
+
+
+async def wait_for_challenge_signal_or_progress(
+    agent: AgentV,
+    *,
+    context: str,
+    timeout_seconds: float,
+    progressed: Callable[[], Awaitable[bool]],
+    challenge_visible: Callable[[], Awaitable[bool]],
+    poll_interval_seconds: float = 0.25,
+    stable_gone_seconds: float = 4.0,
+) -> ChallengeSignal | None:
+    """Stop the login solver when Epic advances or the challenge stays hidden.
+
+    A temporarily hidden iframe is not enough to cancel the solver: it must
+    remain hidden for stable_gone_seconds. Returning None means Epic progressed
+    or the challenge disappeared before the solver returned a result.
+    """
+    task = asyncio.create_task(
+        wait_for_challenge_signal(
+            agent, context=context, timeout_seconds=timeout_seconds
+        )
+    )
+    hidden_since: float | None = None
+    cancellation_reason: str | None = None
+
+    try:
+        while not task.done():
+            if await progressed():
+                cancellation_reason = "epic_login_progressed"
+                break
+
+            if await challenge_visible():
+                hidden_since = None
+            else:
+                now = time.monotonic()
+                if hidden_since is None:
+                    hidden_since = now
+                elif now - hidden_since >= stable_gone_seconds:
+                    cancellation_reason = "challenge_stably_hidden"
+                    break
+
+            await asyncio.sleep(max(0.01, poll_interval_seconds))
+
+        if task.done():
+            return await task
+
+        logger.info(
+            "Canceling stale login CAPTCHA solver | context={} | reason={}",
+            context,
+            cancellation_reason,
+        )
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return None
+    finally:
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
 
 
 def detach_agent_listener(page, agent) -> None:
