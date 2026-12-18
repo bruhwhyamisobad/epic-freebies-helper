@@ -62,8 +62,10 @@ jobs:
           app/services/epic_totp_service.py
           app/services/session_persistence.py
           app/extensions/cleanup.py
+          app/extensions/hcaptcha_runtime.py
           app/extensions/http_client.py
           app/extensions/llm_adapter.py
+          app/services/epic_games_service.py
           app/settings.py
           app/utils.py
           tests/test_accounts.py
@@ -72,10 +74,16 @@ jobs:
           tests/test_login_visibility.py
           tests/test_log_redaction.py
           tests/test_session_persistence.py
+          tests/test_checkout_state_machine.py
           tests/test_cleanup.py
           tests/test_deploy_scheduler.py
+          tests/test_deploy_timeout.py
           tests/test_glm_adapter.py
+          tests/test_hcaptcha_runtime.py
           tests/test_http_client.py
+          tests/test_mobile_and_session.py
+          tests/test_product_discovery.py
+          tests/test_promotions_parser.py
           tests/test_settings_config.py
 
       - name: Run test suite
