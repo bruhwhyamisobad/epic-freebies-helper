@@ -117,7 +117,11 @@ class EpicSettings(AgentConfig):
         return super().create_cache_key(captcha_payload, request_type, prompt)
 
     ENABLE_APSCHEDULER: bool = Field(default=True)
-    TASK_TIMEOUT_SECONDS: int = Field(default=900)
+    TASK_TIMEOUT_SECONDS: int = Field(
+        default=1800,
+        ge=0,
+        description="Maximum seconds for one account's browser collection; 0 disables the cap.",
+    )
     RECORD_RETENTION_DAYS: int = Field(
         default=30,
         ge=0,

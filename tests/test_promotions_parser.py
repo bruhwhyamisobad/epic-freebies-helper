@@ -133,18 +133,19 @@ def test_get_promotions_retries_and_caches_successful_response(monkeypatch, tmp_
     calls = []
     data = _payload([_element()])
 
-    def handler(request):
-        calls.append(request)
-        if len(calls) == 1:
-            return httpx.Response(503, request=request)
-        return httpx.Response(200, json=data, request=request)
+    class MockAsyncTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request):
+            calls.append(request)
+            if len(calls) == 1:
+                return httpx.Response(503, request=request)
+            return httpx.Response(200, json=data, request=request)
 
     monkeypatch.setattr(service, "PROMOTIONS_RETRY_DELAY", 0)
     monkeypatch.setattr(service, "RUNTIME_DIR", tmp_path)
 
     games = asyncio.run(
         service.get_promotions(
-            transport=httpx.MockTransport(handler),
+            transport=MockAsyncTransport(),
             now=NOW,
         )
     )

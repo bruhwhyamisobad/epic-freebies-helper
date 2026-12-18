@@ -1075,7 +1075,7 @@ class EpicAuthorization:
                     self._drain_queue(self._login_error_signal)
                     self._drain_queue(self._is_refresh_csrf_signal)
                     detach_agent_listener(self.page, agent)
-                    agent = AgentV(page=self.page, agent_config=settings)
+                    agent = create_challenge_agent(page=self.page, agent_config=settings)
 
             logger.success("Login success")
 
