@@ -95,6 +95,22 @@ class FakePage:
         return None
 
 
+def _patch_challenge_wait(monkeypatch, waiter):
+    async def wait_with_progress(
+        agent,
+        *,
+        context,
+        timeout_seconds,
+        progressed,
+        challenge_visible,
+    ):
+        return await waiter(agent, context=context, timeout_seconds=timeout_seconds)
+
+    monkeypatch.setattr(
+        auth_module, "wait_for_challenge_signal_or_progress", wait_with_progress
+    )
+
+
 def test_email_step_hcaptcha_is_solved_before_waiting_for_password(monkeypatch):
     page = FakePage()
     authorization = EpicAuthorization(page)
@@ -109,7 +125,7 @@ def test_email_step_hcaptcha_is_solved_before_waiting_for_password(monkeypatch):
         return ChallengeSignal.SUCCESS
 
     monkeypatch.setattr(authorization, "_has_visible_hcaptcha", captcha_is_visible)
-    monkeypatch.setattr(auth_module, "wait_for_challenge_signal", solve_email_challenge)
+    _patch_challenge_wait(monkeypatch, solve_email_challenge)
 
     asyncio.run(authorization._wait_for_password_or_challenge(object(), timeout_seconds=2))
 
@@ -132,7 +148,7 @@ def test_email_form_is_resubmitted_after_captcha_clears(monkeypatch):
         return ChallengeSignal.SUCCESS
 
     monkeypatch.setattr(authorization, "_has_visible_hcaptcha", captcha_is_visible)
-    monkeypatch.setattr(auth_module, "wait_for_challenge_signal", solve_email_challenge)
+    _patch_challenge_wait(monkeypatch, solve_email_challenge)
 
     asyncio.run(authorization._wait_for_password_or_challenge(object(), timeout_seconds=2))
 
@@ -170,7 +186,7 @@ def test_login_captcha_budget_is_shared_and_success_resets_consecutive_failures(
         return signal
 
     monkeypatch.setattr(authorization, "_has_visible_hcaptcha", captcha_is_visible)
-    monkeypatch.setattr(auth_module, "wait_for_challenge_signal", solve_challenge)
+    _patch_challenge_wait(monkeypatch, solve_challenge)
 
     asyncio.run(
         authorization._await_login_outcome(
@@ -199,7 +215,7 @@ def test_login_captcha_budget_stops_after_three_consecutive_failures(monkeypatch
         return ChallengeSignal.FAILURE
 
     monkeypatch.setattr(authorization, "_has_visible_hcaptcha", captcha_is_visible)
-    monkeypatch.setattr(auth_module, "wait_for_challenge_signal", fail_challenge)
+    _patch_challenge_wait(monkeypatch, fail_challenge)
 
     with pytest.raises(auth_module.PlaywrightTimeoutError, match="3 consecutive unsuccessful"):
         asyncio.run(
@@ -292,7 +308,7 @@ def test_readonly_email_with_visible_password_uses_password_step(monkeypatch):
     monkeypatch.setattr(authorization, "_wait_for_login_form", no_wait_for_email_form)
     monkeypatch.setattr(authorization, "_submit_login_or_accept_challenge", no_submit_click)
     monkeypatch.setattr(authorization, "_await_login_outcome", no_login_outcome)
-    monkeypatch.setattr(auth_module, "wait_for_challenge_signal", no_captcha_wait)
+    _patch_challenge_wait(monkeypatch, no_captcha_wait)
     monkeypatch.setattr(auth_module.settings, "EPIC_EMAIL", "user@example.test")
     monkeypatch.setattr(auth_module.settings, "EPIC_PASSWORD", SecretStr("test-password"))
 
