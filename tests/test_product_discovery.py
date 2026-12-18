@@ -188,7 +188,10 @@ def test_order_discovery_uses_free_now_fallback_when_api_is_empty(monkeypatch):
 
     monkeypatch.setattr(agent, "_sync_order_history", synced_orders)
     monkeypatch.setattr(agent, "_scrape_free_now", scrape)
-    monkeypatch.setattr(service, "get_promotions", lambda: [])
+    async def get_promotions():
+        return []
+
+    monkeypatch.setattr(service, "get_promotions", get_promotions)
     monkeypatch.setattr(service, "append_mobile_promotions", None)
 
     asyncio.run(agent._check_orders())

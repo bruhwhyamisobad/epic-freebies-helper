@@ -156,7 +156,10 @@ def test_pc_order_check_matches_offer_id_before_shared_namespace(monkeypatch):
         )
         is True
     )
-    monkeypatch.setattr(epic_games_service, "get_promotions", lambda: [pc_promo])
+    async def get_pc_promotions():
+        return [pc_promo]
+
+    monkeypatch.setattr(epic_games_service, "get_promotions", get_pc_promotions)
     monkeypatch.setattr(epic_games_service, "append_mobile_promotions", None)
     agent = EpicAgent(SimpleNamespace(url="https://store.epicgames.com/en-US/free-games"))
     agent._orders = [android_order]
