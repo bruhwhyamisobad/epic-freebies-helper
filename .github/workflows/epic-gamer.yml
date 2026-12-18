@@ -59,12 +59,12 @@ jobs:
           sudo apt-get install -y xvfb libxml2-dev libxslt-dev
 
       - name: Install dependencies
-        run: uv sync
+        run: uv sync --locked
 
       - name: Validate hCaptcha protocol contract
         env:
           PYTHONPATH: app
-        run: uv run python scripts/check_hcaptcha_contract.py
+        run: uv run --locked --no-sync python scripts/check_hcaptcha_contract.py
 
       # 增加 GITHUB_TOKEN 以降低 Camoufox 下载时的 403 频率限制。
       # 即使这里失败，运行时也可以回退到 Playwright Firefox。
@@ -72,10 +72,10 @@ jobs:
         continue-on-error: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: uv run camoufox fetch
+        run: uv run --locked --no-sync camoufox fetch
 
       - name: Install Playwright Firefox fallback
-        run: uv run playwright install firefox
+        run: uv run --locked --no-sync playwright install firefox
 
       - name: Restore encrypted browser session
         id: restore-session
@@ -102,7 +102,7 @@ jobs:
             if git -C "$work/repo" cat-file -e FETCH_HEAD:session-state.enc 2>/dev/null; then
               git -C "$work/repo" show FETCH_HEAD:session-state.enc > "$work/session-state.enc"
               set +e
-              PYTHONPATH=app uv run --locked python app/services/session_persistence.py restore \
+              PYTHONPATH=app uv run --locked --no-sync python app/services/session_persistence.py restore \
                 --input "$work/session-state.enc" \
                 --destination app/volumes/user_data
               restore_status=$?
@@ -164,7 +164,7 @@ jobs:
           PYTHONPATH: app
         run: |
           echo "🚀 启动定时领取任务（支持 Gemini/AiHubMix/GLM）..."
-          xvfb-run --auto-servernum --server-num=1 --server-args='-screen 0, 1920x1080x24' uv run app/deploy.py
+          xvfb-run --auto-servernum --server-num=1 --server-args='-screen 0, 1920x1080x24' uv run --locked --no-sync app/deploy.py
 
       - name: Write success summary
         if: success()
@@ -308,7 +308,7 @@ jobs:
 
           output="$RUNNER_TEMP/epic-session-state/session-state.enc"
           mkdir -p "$(dirname "$output")"
-          PYTHONPATH=app uv run --locked python app/services/session_persistence.py pack \
+          PYTHONPATH=app uv run --locked --no-sync python app/services/session_persistence.py pack \
             --source app/volumes/user_data \
             --output "$output"
 

@@ -17,6 +17,66 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 BUDGET_SLACK = 10.0
 
 
+class LoginCaptchaBudget:
+    """Bound CAPTCHA work across every stage of one Epic sign-in attempt."""
+
+    def __init__(
+        self, max_consecutive_failures: int = 3, max_total_rounds: int = 10
+    ) -> None:
+        if max_consecutive_failures < 1 or max_total_rounds < 1:
+            raise ValueError("CAPTCHA budget limits must be positive")
+        self.max_consecutive_failures = max_consecutive_failures
+        self.max_total_rounds = max_total_rounds
+        self.consecutive_failures = 0
+        self.total_rounds = 0
+
+    @property
+    def can_attempt(self) -> bool:
+        """Whether another challenge may be started under both limits."""
+        return (
+            self.consecutive_failures < self.max_consecutive_failures
+            and self.total_rounds < self.max_total_rounds
+        )
+
+    @property
+    def failure_limit_reached(self) -> bool:
+        return self.consecutive_failures >= self.max_consecutive_failures
+
+    def record(
+        self, signal: ChallengeSignal | None, *, challenge_gone: bool = False
+    ) -> str:
+        """Record one solver round; a successful solve resets consecutive failures.
+
+        A challenge that disappears before a result is obtained is neutral. It still
+        consumes one total round so a repeatedly disappearing challenge cannot loop
+        forever.
+        """
+        self.total_rounds += 1
+
+        if signal is ChallengeSignal.SUCCESS:
+            self.consecutive_failures = 0
+            outcome = "solved"
+        elif challenge_gone:
+            outcome = "gone"
+        else:
+            self.consecutive_failures += 1
+            outcome = "failed"
+
+        logger.info(
+            "Login hCaptcha round {}: {} | consecutive_failures={}/{} | total_limit={}",
+            self.total_rounds,
+            outcome,
+            self.consecutive_failures,
+            self.max_consecutive_failures,
+            self.max_total_rounds,
+        )
+        return outcome
+
+    def reset_for_new_page(self) -> None:
+        """Reset consecutive failures after a fresh sign-in page, retaining total rounds."""
+        self.consecutive_failures = 0
+
+
 def enable_thinking(models) -> list[str]:
     """Enable HIGH thinking for Gemini 3.x models missing from hcaptcha-challenger's list."""
     from hcaptcha_challenger.models import THINKING_LEVEL_MODELS

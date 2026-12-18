@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import services.epic_games_service as service
 from extensions.hcaptcha_runtime import (
+    LoginCaptchaBudget,
     detach_agent_listener,
     enable_thinking,
     prepare_challenge_agent,
@@ -33,6 +34,42 @@ def test_detach_agent_listener_is_safe_when_agent_has_no_handler():
             raise AssertionError("no handler should be removed")
 
     detach_agent_listener(Page(), SimpleNamespace())
+
+
+def test_login_captcha_budget_resets_failures_after_success():
+    budget = LoginCaptchaBudget()
+
+    assert budget.record(ChallengeSignal.FAILURE) == "failed"
+    assert budget.record(ChallengeSignal.FAILURE) == "failed"
+    assert budget.consecutive_failures == 2
+
+    assert budget.record(ChallengeSignal.SUCCESS) == "solved"
+    assert budget.consecutive_failures == 0
+    assert budget.total_rounds == 3
+    assert budget.can_attempt
+
+
+def test_login_captcha_budget_treats_vanished_challenge_as_neutral():
+    budget = LoginCaptchaBudget()
+
+    assert budget.record(ChallengeSignal.FAILURE, challenge_gone=True) == "gone"
+    assert budget.consecutive_failures == 0
+    assert budget.total_rounds == 1
+
+
+def test_login_captcha_budget_resets_failures_but_keeps_total_on_new_page():
+    budget = LoginCaptchaBudget()
+    budget.record(ChallengeSignal.FAILURE)
+    budget.reset_for_new_page()
+
+    assert budget.consecutive_failures == 0
+    assert budget.total_rounds == 1
+
+    for _ in range(budget.max_total_rounds - budget.total_rounds):
+        budget.record(ChallengeSignal.SUCCESS)
+
+    assert budget.total_rounds == budget.max_total_rounds
+    assert not budget.can_attempt
 
 
 def test_checkout_wait_stops_and_cancels_solver_after_order_confirmation(monkeypatch):

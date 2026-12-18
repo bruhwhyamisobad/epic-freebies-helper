@@ -148,6 +148,73 @@ def test_stale_epic_captcha_banner_requests_a_fresh_login_page():
         asyncio.run(authorization._wait_for_password_or_challenge(object(), timeout_seconds=2))
 
 
+def test_login_captcha_budget_is_shared_and_success_resets_consecutive_failures(monkeypatch):
+    page = FakePage(url="https://www.epicgames.com/id/login?lang=en-US")
+    authorization = EpicAuthorization(page)
+    signals = [
+        ChallengeSignal.FAILURE,
+        ChallengeSignal.FAILURE,
+        ChallengeSignal.SUCCESS,
+        ChallengeSignal.FAILURE,
+        ChallengeSignal.FAILURE,
+        ChallengeSignal.SUCCESS,
+    ]
+
+    async def captcha_is_visible():
+        return True
+
+    async def solve_challenge(agent, *, context, timeout_seconds):
+        signal = signals.pop(0)
+        if not signals:
+            authorization._is_login_success_signal.put_nowait({"accountId": "test"})
+        return signal
+
+    monkeypatch.setattr(authorization, "_has_visible_hcaptcha", captcha_is_visible)
+    monkeypatch.setattr(auth_module, "wait_for_challenge_signal", solve_challenge)
+
+    asyncio.run(
+        authorization._await_login_outcome(
+            "https://www.epicgames.com/id/login?lang=en-US",
+            object(),
+            timeout_seconds=5,
+        )
+    )
+
+    assert authorization._login_captcha_budget.total_rounds == 6
+    assert authorization._login_captcha_budget.consecutive_failures == 0
+    assert authorization._login_captcha_budget.can_attempt
+
+
+def test_login_captcha_budget_stops_after_three_consecutive_failures(monkeypatch):
+    page = FakePage(url="https://www.epicgames.com/id/login?lang=en-US")
+    authorization = EpicAuthorization(page)
+    attempts = 0
+
+    async def captcha_is_visible():
+        return True
+
+    async def fail_challenge(agent, *, context, timeout_seconds):
+        nonlocal attempts
+        attempts += 1
+        return ChallengeSignal.FAILURE
+
+    monkeypatch.setattr(authorization, "_has_visible_hcaptcha", captcha_is_visible)
+    monkeypatch.setattr(auth_module, "wait_for_challenge_signal", fail_challenge)
+
+    with pytest.raises(auth_module.PlaywrightTimeoutError, match="3 consecutive unsuccessful"):
+        asyncio.run(
+            authorization._await_login_outcome(
+                "https://www.epicgames.com/id/login?lang=en-US",
+                object(),
+                timeout_seconds=5,
+            )
+        )
+
+    assert attempts == 3
+    assert authorization._login_captcha_budget.total_rounds == 3
+    assert authorization._login_captcha_budget.consecutive_failures == 3
+
+
 def test_login_api_errors_log_only_the_error_code():
     private_email = "private-account@example.test"
     private_detail = "private-account-session-detail"
