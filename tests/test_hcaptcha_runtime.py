@@ -1,8 +1,15 @@
 import asyncio
+
+import pytest
 from types import SimpleNamespace
 
 import services.epic_games_service as service
-from extensions.hcaptcha_runtime import detach_agent_listener
+from extensions.hcaptcha_runtime import (
+    detach_agent_listener,
+    enable_thinking,
+    prepare_challenge_agent,
+    reset_solver_queues,
+)
 from services.epic_games_service import EpicGames
 
 
@@ -64,3 +71,74 @@ def test_checkout_wait_stops_and_cancels_solver_after_order_confirmation(monkeyp
     assert result is None
     assert started.is_set()
     assert cancelled.is_set()
+
+
+
+def test_reset_solver_queues_discards_stale_responses_and_keeps_newest_payload():
+    agent = SimpleNamespace(
+        _captcha_response_queue=asyncio.Queue(),
+        _captcha_payload_queue=asyncio.Queue(),
+    )
+    agent._captcha_response_queue.put_nowait("stale-pass")
+    agent._captcha_response_queue.put_nowait("stale-failure")
+    for payload in ("old", "older", "newest"):
+        agent._captcha_payload_queue.put_nowait(payload)
+
+    assert reset_solver_queues(agent) == 4
+    assert agent._captcha_response_queue.empty()
+    assert agent._captcha_payload_queue.get_nowait() == "newest"
+    assert agent._captcha_payload_queue.empty()
+
+
+def test_prepare_challenge_agent_retries_until_replacement_frame_is_ready():
+    calls = []
+    replacement_frame = object()
+
+    class Page:
+        async def wait_for_timeout(self, _milliseconds):
+            return None
+
+    class RoboticArm:
+        async def get_challenge_frame_locator(self):
+            calls.append(len(calls) + 1)
+            return replacement_frame if len(calls) == 2 else None
+
+    agent = SimpleNamespace(page=Page(), robotic_arm=RoboticArm())
+    assert prepare_challenge_agent(agent, timeout_seconds=1) is agent
+
+    frame = asyncio.run(agent.robotic_arm.get_challenge_frame_locator())
+
+    assert frame is replacement_frame
+    assert len(calls) == 2
+
+
+def test_prepare_challenge_agent_fails_after_bounded_frame_wait():
+    class Page:
+        async def wait_for_timeout(self, _milliseconds):
+            return None
+
+    class RoboticArm:
+        async def get_challenge_frame_locator(self):
+            return None
+
+    agent = SimpleNamespace(page=Page(), robotic_arm=RoboticArm())
+    prepare_challenge_agent(agent, timeout_seconds=0)
+
+    from playwright.async_api import TimeoutError as PlaywrightTimeoutError
+
+    with pytest.raises(PlaywrightTimeoutError, match="challenge frame did not become ready"):
+        asyncio.run(agent.robotic_arm.get_challenge_frame_locator())
+
+
+def test_enable_thinking_registers_unknown_gemini_three_models_idempotently():
+    from hcaptcha_challenger.models import THINKING_LEVEL_MODELS
+
+    original = list(THINKING_LEVEL_MODELS)
+    model = "gemini-3.8-flash"
+    try:
+        added = enable_thinking([model, "gemini-2.5-flash", None])
+        assert added == ([model] if model not in original else [])
+        assert enable_thinking([model]) == []
+        assert model in THINKING_LEVEL_MODELS
+    finally:
+        THINKING_LEVEL_MODELS[:] = original

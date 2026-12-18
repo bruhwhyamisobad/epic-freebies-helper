@@ -22,7 +22,11 @@ from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import expect, Page, Response
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from extensions.hcaptcha_runtime import detach_agent_listener, wait_for_challenge_signal
+from extensions.hcaptcha_runtime import (
+    create_challenge_agent,
+    detach_agent_listener,
+    wait_for_challenge_signal,
+)
 from services.epic_totp_service import redact_totp_inputs, submit_totp_challenge, totp_login_enabled
 from services.playwright_visibility import first_shown, form_step, locator_is_shown, press_submit
 from settings import SCREENSHOTS_DIR, settings
@@ -1037,7 +1041,7 @@ class EpicAuthorization:
     async def _login(self) -> bool | None:
         self._mfa_code_submitted_at = None
         # Initialize the CAPTCHA agent before navigating to Epic's sign-in form.
-        agent = AgentV(page=self.page, agent_config=settings)
+        agent = create_challenge_agent(page=self.page, agent_config=settings)
         logger.debug("Login with Email")
 
         try:

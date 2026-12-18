@@ -1,3 +1,4 @@
+import asyncio
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 
@@ -138,12 +139,14 @@ def test_get_promotions_retries_and_caches_successful_response(monkeypatch, tmp_
             return httpx.Response(503, request=request)
         return httpx.Response(200, json=data, request=request)
 
-    monkeypatch.setattr(service.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(service, "PROMOTIONS_RETRY_DELAY", 0)
     monkeypatch.setattr(service, "RUNTIME_DIR", tmp_path)
 
-    games = service.get_promotions(
-        transport=httpx.MockTransport(handler),
-        now=NOW,
+    games = asyncio.run(
+        service.get_promotions(
+            transport=httpx.MockTransport(handler),
+            now=NOW,
+        )
     )
 
     assert [game.title for game in games] == ["Example Game"]

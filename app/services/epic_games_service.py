@@ -24,7 +24,12 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from tenacity import retry, retry_if_exception_type, stop_after_attempt
 
 from extensions.diagnostics import sanitize_diagnostic_html, sanitize_diagnostic_text
-from extensions.hcaptcha_runtime import detach_agent_listener, wait_for_challenge_signal
+from extensions.http_client import get_async_client
+from extensions.hcaptcha_runtime import (
+    create_challenge_agent,
+    detach_agent_listener,
+    wait_for_challenge_signal,
+)
 from models import OrderItem, Order
 from models import PromotionGame
 from services.epic_authorization_service import EpicAuthorization, EpicManualActionRequiredError
@@ -407,17 +412,29 @@ def parse_promotions(data: Any, now: datetime | None = None) -> List[PromotionGa
     return promotions
 
 
-def _fetch_promotions_json(
-    transport: httpx.BaseTransport | None = None,
+async def _fetch_promotions_json(
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> Any | None:
-    with httpx.Client(
-        timeout=PROMOTIONS_TIMEOUT,
-        transport=transport,
-        follow_redirects=True,
-    ) as client:
+    """Fetch promotions asynchronously, reusing the process-wide pooled client."""
+    owns_client = transport is not None
+    if transport is None:
+        client = await get_async_client()
+    else:
+        client = httpx.AsyncClient(
+            timeout=PROMOTIONS_TIMEOUT,
+            transport=transport,
+            follow_redirects=True,
+        )
+
+    try:
         for attempt in range(1, PROMOTIONS_ATTEMPTS + 1):
             try:
-                response = client.get(URL_PROMOTIONS, params=PROMOTIONS_PARAMS)
+                response = await client.get(
+                    URL_PROMOTIONS,
+                    params=PROMOTIONS_PARAMS,
+                    timeout=PROMOTIONS_TIMEOUT,
+                    follow_redirects=True,
+                )
                 response.raise_for_status()
                 return response.json()
             except (httpx.HTTPError, ValueError) as err:
@@ -428,18 +445,22 @@ def _fetch_promotions_json(
                     err,
                 )
             if attempt < PROMOTIONS_ATTEMPTS:
-                time.sleep(PROMOTIONS_RETRY_DELAY * attempt)
+                await asyncio.sleep(PROMOTIONS_RETRY_DELAY * attempt)
+    finally:
+        if owns_client:
+            await client.aclose()
+
     return None
 
 
-def get_promotions(
+async def get_promotions(
     *,
-    transport: httpx.BaseTransport | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
     now: datetime | None = None,
 ) -> List[PromotionGame]:
-    """Return currently free games without changing synchronous callers."""
+    """Return currently free games without blocking the collection event loop."""
     try:
-        data = _fetch_promotions_json(transport)
+        data = await _fetch_promotions_json(transport)
         if data is None:
             logger.error("Failed to get promotions from the Epic API")
             return []
@@ -688,7 +709,7 @@ class EpicAgent:
             )
 
         self._namespaces = self._namespaces or [order.namespace for order in self._orders]
-        all_promotions = get_promotions()
+        all_promotions = await get_promotions()
         if not all_promotions:
             logger.warning("Promotions API returned no usable items; trying the Free Now page")
             all_promotions = await self._scrape_free_now()
@@ -2395,7 +2416,7 @@ class EpicGames:
     ) -> bool:
         url = promotion.url
         logger.info("🚀 Triggering Instant Checkout Flow...")
-        agent = AgentV(page=page, agent_config=settings)
+        agent = create_challenge_agent(page=page, agent_config=settings)
         order_submitted = False
         deadline = time.monotonic() + max(timeout_ms, 0) / 1000
 
@@ -2792,7 +2813,7 @@ class EpicGames:
                 logger.debug("Verifying Epic cart contains only free items before checkout")
                 await self._ensure_cart_contains_only_free_items(self.page)
 
-                agent = AgentV(page=self.page, agent_config=settings)
+                agent = create_challenge_agent(page=self.page, agent_config=settings)
                 await self.page.click("//button//span[text()='Check Out']")
                 await self._agree_license(self.page)
 

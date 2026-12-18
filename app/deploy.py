@@ -147,6 +147,34 @@ async def _deliver_collection_summary(summary, *, account_label: str | None = No
         await send_collection_summary_to_wxpush(summary, account_label=account_label)
 
 
+async def _execute_browser_tasks_with_timeout(
+    headless: bool | str = True,
+    *,
+    collect_summary: bool = False,
+    account_label: str | None = None,
+):
+    """Bound one account's browser collection; zero disables the application-level cap."""
+    timeout_seconds = settings.TASK_TIMEOUT_SECONDS
+    if timeout_seconds is None or timeout_seconds <= 0:
+        return await execute_browser_tasks(
+            headless=headless, collect_summary=collect_summary
+        )
+
+    try:
+        return await asyncio.wait_for(
+            execute_browser_tasks(headless=headless, collect_summary=collect_summary),
+            timeout=timeout_seconds,
+        )
+    except asyncio.TimeoutError as err:
+        account = f" | account={account_label}" if account_label else ""
+        message = (
+            f"Epic collection exceeded TASK_TIMEOUT_SECONDS={timeout_seconds}s{account}; "
+            "the current account was aborted and a later scheduled run can retry."
+        )
+        logger.error(message)
+        raise TimeoutError(message) from err
+
+
 async def execute_browser_tasks_with_notification(
     headless: bool | str = True, *, account_label: str | None = None
 ) -> str | None:
@@ -177,8 +205,10 @@ async def execute_browser_tasks_with_notification(
         logger.debug("Notification channel(s) enabled: {}", ", ".join(enabled_channels))
 
     try:
-        summary = await execute_browser_tasks(
-            headless=headless, collect_summary=notifications_enabled
+        summary = await _execute_browser_tasks_with_timeout(
+            headless=headless,
+            collect_summary=notifications_enabled,
+            account_label=account_label,
         )
     except Exception as err:
         # Notify first, then decide whether this failure is a rate limit — the
