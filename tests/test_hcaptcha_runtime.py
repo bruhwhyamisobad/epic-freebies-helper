@@ -1,6 +1,7 @@
 import asyncio
 
 import pytest
+from hcaptcha_challenger.models import ChallengeSignal
 from types import SimpleNamespace
 
 import services.epic_games_service as service

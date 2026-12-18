@@ -1045,6 +1045,8 @@ class EpicAuthorization:
                 login_confirmed = True
                 break
             except PlaywrightTimeoutError:
+                if self._login_captcha_budget.failure_limit_reached:
+                    self._ensure_login_captcha_budget()
                 if await self._has_visible_hcaptcha():
                     self._ensure_login_captcha_budget()
                     logger.warning(
