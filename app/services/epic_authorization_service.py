@@ -26,7 +26,6 @@ from extensions.hcaptcha_runtime import (
     LoginCaptchaBudget,
     create_challenge_agent,
     detach_agent_listener,
-    wait_for_challenge_signal,
     wait_for_challenge_signal_or_progress,
 )
 from services.epic_totp_service import redact_totp_inputs, submit_totp_challenge, totp_login_enabled
