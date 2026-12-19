@@ -114,6 +114,57 @@ def test_non_login_order_history_failure_does_not_force_reauthentication(monkeyp
     assert game._session_recovery_failed is True
 
 
+def test_turnstile_waits_for_passive_clearance_before_checkbox_click(monkeypatch):
+    class Locator:
+        def __init__(self, page, selector):
+            self.page = page
+            self.selector = selector
+
+        @property
+        def first(self):
+            return self
+
+        async def evaluate_all(self, _script):
+            return False
+
+        async def is_visible(self):
+            return self.page.active and self.selector in service.CLOUDFLARE_CHALLENGE_SELECTORS
+
+        async def inner_text(self, **_kwargs):
+            return ""
+
+    class Page:
+        frames = []
+
+        def __init__(self):
+            self.active = True
+
+        def locator(self, selector):
+            return Locator(self, selector)
+
+        async def wait_for_timeout(self, timeout_ms):
+            assert timeout_ms == 500
+            self.active = False
+
+    page = Page()
+    clicks = []
+
+    async def unexpected_click(_page):
+        clicks.append(True)
+        return True
+
+    monkeypatch.setattr(
+        EpicGames, "_click_cloudflare_turnstile_checkbox", staticmethod(unexpected_click)
+    )
+
+    assert asyncio.run(
+        EpicGames._handle_cloudflare_turnstile(
+            page, "https://store.epicgames.com/en-US/p/example", timeout_seconds=2
+        )
+    ) is True
+    assert clicks == []
+
+
 class _NotFoundLocator:
     def __init__(self, visible=False):
         self.visible = visible
