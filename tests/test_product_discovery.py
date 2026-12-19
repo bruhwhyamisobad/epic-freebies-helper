@@ -1,4 +1,5 @@
 import asyncio
+from types import SimpleNamespace
 
 import services.epic_games_service as service
 from services.epic_games_service import EpicAgent, EpicGames, PromotionGame
@@ -23,6 +24,94 @@ def test_alternate_product_url_only_changes_known_epic_product_routes():
     assert service.alternate_product_url(bundle) == product
     assert service.alternate_product_url("https://evil.example/en-US/p/example") is None
     assert service.alternate_product_url("https://store.epicgames.com/en-US/free-games") is None
+
+
+def test_cloudflare_turnstile_detection_ignores_completed_response_token():
+    class Locator:
+        def __init__(self, *, visible=False, token=False):
+            self.visible = visible
+            self.token = token
+
+        @property
+        def first(self):
+            return self
+
+        async def evaluate_all(self, _script):
+            return self.token
+
+        async def is_visible(self):
+            return self.visible
+
+        async def count(self):
+            return 0
+
+        async def inner_text(self, **_kwargs):
+            return ""
+
+    class Page:
+        frames = []
+
+        def __init__(self, *, active, token=False):
+            self.active = active
+            self.token = token
+
+        def locator(self, selector):
+            if selector == service.TURNSTILE_RESPONSE_SELECTOR:
+                return Locator(token=self.token)
+            if selector in service.CLOUDFLARE_CHALLENGE_SELECTORS:
+                return Locator(visible=self.active)
+            return Locator()
+
+    assert asyncio.run(EpicGames._is_cloudflare_turnstile_active(Page(active=True))) is True
+    assert asyncio.run(
+        EpicGames._is_cloudflare_turnstile_active(Page(active=True, token=True))
+    ) is False
+
+
+def test_expired_epic_session_redirect_triggers_one_reauthentication(monkeypatch):
+    page = SimpleNamespace(url="https://www.epicgames.com/id/login/switch-account")
+    calls = []
+
+    async def expired_order_history(_self):
+        raise RuntimeError("order history redirected to login")
+
+    async def reauthenticate(_self):
+        calls.append("reauth")
+        page.url = "https://store.epicgames.com/en-US/free-games"
+        return True
+
+    monkeypatch.setattr(service.EpicAuthorization, "_fetch_order_history_payload", expired_order_history)
+    monkeypatch.setattr(service.EpicAuthorization, "invoke", reauthenticate)
+
+    game = EpicGames(page)
+    assert asyncio.run(
+        game._ensure_collection_session(page, reason="before the next promotion")
+    ) is True
+    assert calls == ["reauth"]
+    assert game._session_recovered is True
+    assert game._session_recovery_failed is False
+
+
+def test_non_login_order_history_failure_does_not_force_reauthentication(monkeypatch):
+    page = SimpleNamespace(
+        url="https://www.epicgames.com/account/v2/payment/ajaxGetOrderHistory"
+    )
+
+    async def failed_order_history(_self):
+        raise RuntimeError("temporary endpoint failure")
+
+    async def unexpected_reauthentication(_self):
+        raise AssertionError("a non-login endpoint failure must not force a full login")
+
+    monkeypatch.setattr(service.EpicAuthorization, "_fetch_order_history_payload", failed_order_history)
+    monkeypatch.setattr(service.EpicAuthorization, "invoke", unexpected_reauthentication)
+
+    game = EpicGames(page)
+    assert asyncio.run(
+        game._ensure_collection_session(page, reason="before the next promotion")
+    ) is False
+    assert game._session_recovery_attempted is False
+    assert game._session_recovery_failed is True
 
 
 class _NotFoundLocator:
