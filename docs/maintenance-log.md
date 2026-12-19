@@ -1697,3 +1697,25 @@
   - The Gemini example and override comment now use `gemini-3.8-flash`; the four ineffective Docker environment settings and their comments were removed.
 - Verification:
   - Regression tests were added but not run, as required by `AGENTS.md`. The pull request's automated workflow is the permitted test and lint path.
+
+
+### 2026-12-18 Refresh compatible Python dependencies
+
+- Symptom:
+  - The project dependency lockfile still contained older releases of the HTTP client, settings library, cryptography, scheduler, and development tools.
+  - Blindly upgrading the browser stack would break the application's current fingerprint and Camoufox integration APIs.
+- Root-cause judgment:
+  - The project uses uv with pyproject.toml for dependency constraints and uv.lock for exact resolved versions.
+  - BrowserForge 2.x and Camoufox 0.5.x are API-incompatible with the current application and hCaptcha integration; Camoufox 0.4.11 also requires a compatible Playwright release.
+  - Ruff 0.17 adds new default lint rules, which surfaced legacy findings unrelated to this dependency refresh.
+- Changed files:
+  - pyproject.toml
+  - uv.lock
+  - docker/Dockerfile
+  - .github/workflows/python-tests.yml
+  - docs/maintenance-log.md
+- Result:
+  - Updated APScheduler to 3.11.3, pydantic-settings to 2.16.4, HTTPX to 0.29.0, PyOTP to 2.12.5, cryptography to 51.0.1, Black to 26.12.0, pytest to 9.2.0, and Ruff to 0.17.8; compatible transitive dependencies were resolved with uv.
+  - Kept hcaptcha-challenger at 0.19.0, BrowserForge at 1.2.4, and Camoufox at 0.4.11 to preserve the currently used APIs. Pinned Playwright to 1.58.0 and aligned the Docker Playwright image to the same version.
+  - Explicitly pinned Ruff lint selection to its original E4/E7/E9/F baseline so a Ruff upgrade does not silently introduce a large, unrelated cleanup requirement.
+  - Regenerated the lockfile with uv lock --upgrade; uv sync --locked --dev completed in CI. The pull-request workflow will run the full tests and lint checks against the refreshed lockfile.
