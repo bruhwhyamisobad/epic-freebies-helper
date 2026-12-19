@@ -1692,7 +1692,7 @@
   - `docker/.env`
   - `docs/maintenance-log.md`
 - Result:
-  - Product navigation now waits for Cloudflare verification, makes at most one visible checkbox click per challenge attempt, retries the product navigation once, and skips the page if verification remains incomplete. It does not attempt to solve visual challenges.
+  - Product navigation first allows a five-second passive clearance window, then makes at most one visible checkbox click per challenge attempt, retries the product navigation once, and skips the page if verification remains incomplete. It does not attempt to solve visual challenges.
   - Collection revalidates the order-history session between promotions, before cart checkout, and after unconfirmed claims. A login redirect permits one full re-authentication; unconfirmed promotions are retried once after successful recovery. Existing free-item, zero-total, and non-free-cart safeguards remain in place.
   - The Gemini example and override comment now use `gemini-3.8-flash`; the four ineffective Docker environment settings and their comments were removed.
 - Verification:
