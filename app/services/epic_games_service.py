@@ -133,6 +133,16 @@ PROMOTIONS_TIMEOUT = 20.0
 PROMOTIONS_ATTEMPTS = 3
 PROMOTIONS_RETRY_DELAY = 2.0
 CAPTCHA_PROGRESS_POLL_INTERVAL = 1.5
+TURNSTILE_FRAME_SELECTOR = 'iframe[src*="challenges.cloudflare.com"]'
+TURNSTILE_RESPONSE_SELECTOR = (
+    'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+)
+CLOUDFLARE_CHALLENGE_SELECTORS = (
+    "#challenge-running",
+    "#challenge-stage",
+    "#challenge-form",
+    ".cf-browser-verification",
+)
 _SLUG_RE = re.compile(r"[\w.~-]+(?:/[\w.~-]+)*")
 PurchaseContainer = FrameLocator | Frame | Page
 
@@ -793,6 +803,71 @@ class EpicGames:
     def __init__(self, page: Page):
         self.page = page
         self._promotions: List[PromotionGame] = []
+        self._session_recovery_attempted = False
+        self._session_recovered = False
+        self._session_recovery_failed = False
+
+    @staticmethod
+    def _is_epic_login_redirect(page: Page) -> bool:
+        current = urlsplit(page.url)
+        return current.hostname in {
+            "www.epicgames.com",
+            "accounts.epicgames.com",
+            "store.epicgames.com",
+        } and current.path.startswith("/id/login")
+
+    async def _ensure_collection_session(self, page: Page, *, reason: str) -> bool:
+        """Verify order-history access and perform at most one full re-authentication."""
+        authorization = EpicAuthorization(page)
+        try:
+            await authorization._fetch_order_history_payload()
+            return True
+        except EpicManualActionRequiredError:
+            raise
+        except Exception as err:
+            if not self._is_epic_login_redirect(page):
+                self._session_recovery_failed = True
+                logger.error(
+                    "Could not verify the Epic account session {} | error_type={}",
+                    reason,
+                    type(err).__name__,
+                )
+                return False
+
+            if self._session_recovery_attempted:
+                self._session_recovery_failed = True
+                logger.error(
+                    "Epic session expired again {}; the single recovery attempt is already used",
+                    reason,
+                )
+                return False
+
+            self._session_recovery_attempted = True
+            logger.warning(
+                "Epic account session expired {}; attempting one bounded re-authentication",
+                reason,
+            )
+            try:
+                authenticated = await authorization.invoke()
+            except EpicManualActionRequiredError:
+                raise
+            except Exception as login_error:
+                self._session_recovery_failed = True
+                logger.error(
+                    "Epic session re-authentication failed {} | error_type={}",
+                    reason,
+                    type(login_error).__name__,
+                )
+                return False
+
+            if not authenticated:
+                self._session_recovery_failed = True
+                logger.error("Epic session re-authentication did not succeed {}", reason)
+                return False
+
+            self._session_recovered = True
+            logger.success("Epic account session restored {}; continuing collection", reason)
+            return True
 
     @staticmethod
     async def _locator_visible_text(locator, timeout: int | None = None) -> str:
@@ -804,6 +879,90 @@ class EpicGames:
     @staticmethod
     async def _page_text(page: Page, timeout: int | None = None) -> str:
         return await EpicGames._locator_visible_text(page.locator("body"), timeout=timeout)
+
+    @staticmethod
+    async def _is_cloudflare_turnstile_active(page: Page) -> bool:
+        """Detect an active Cloudflare challenge without mistaking a completed token for one."""
+        with suppress(Exception):
+            has_token = await page.locator(TURNSTILE_RESPONSE_SELECTOR).evaluate_all(
+                "elements => elements.some(element => Boolean(element.value))"
+            )
+            if has_token:
+                return False
+
+        for selector in CLOUDFLARE_CHALLENGE_SELECTORS:
+            with suppress(Exception):
+                if await page.locator(selector).first.is_visible():
+                    return True
+
+        with suppress(Exception):
+            frames = page.locator(TURNSTILE_FRAME_SELECTOR)
+            for index in range(min(await frames.count(), 3)):
+                if await frames.nth(index).is_visible():
+                    return True
+
+        body_text = await EpicGames._page_text(page, timeout=1500)
+        return any(
+            marker in body_text
+            for marker in (
+                "VERIFY YOU ARE HUMAN",
+                "VERIFY THAT YOU ARE HUMAN",
+                "CHECKING YOUR BROWSER",
+                "PERFORMING SECURITY VERIFICATION",
+            )
+        )
+
+    @staticmethod
+    async def _click_cloudflare_turnstile_checkbox(page: Page) -> bool:
+        """Click a visible Turnstile checkbox once; do not attempt to solve visual challenges."""
+        for frame in getattr(page, "frames", []):
+            if "challenges.cloudflare.com" not in (frame.url or "").lower():
+                continue
+            with suppress(Exception):
+                checkboxes = frame.locator("input[type='checkbox'], [role='checkbox']")
+                for index in range(min(await checkboxes.count(), 3)):
+                    checkbox = checkboxes.nth(index)
+                    if await checkbox.is_visible():
+                        await checkbox.click(timeout=3000)
+                        return True
+        return False
+
+    @staticmethod
+    async def _handle_cloudflare_turnstile(
+        page: Page, url: str, timeout_seconds: int = 20
+    ) -> bool:
+        if not await EpicGames._is_cloudflare_turnstile_active(page):
+            return True
+
+        logger.warning(
+            "Cloudflare Turnstile appeared on a product page; waiting for verification | url='{}'",
+            url,
+        )
+        deadline = time.monotonic() + timeout_seconds
+        checkbox_attempted = False
+
+        while time.monotonic() < deadline:
+            if not await EpicGames._is_cloudflare_turnstile_active(page):
+                logger.success("Cloudflare product-page verification cleared | url='{}'", url)
+                return True
+
+            if not checkbox_attempted:
+                checkbox_attempted = True
+                with suppress(Exception):
+                    if await EpicGames._click_cloudflare_turnstile_checkbox(page):
+                        logger.info("Clicked the visible Cloudflare Turnstile checkbox once")
+
+            with suppress(Exception):
+                await page.wait_for_timeout(1000)
+
+        cleared = not await EpicGames._is_cloudflare_turnstile_active(page)
+        if not cleared:
+            logger.warning(
+                "Cloudflare Turnstile did not clear within the bounded wait; skipping this "
+                "product page rather than proceeding without verification | url='{}'",
+                url,
+            )
+        return cleared
 
     @staticmethod
     async def _frame_texts(page: Page, timeout: int | None = None) -> list[str]:
@@ -1266,6 +1425,7 @@ class EpicGames:
         if alternate and alternate != url:
             candidates.append(alternate)
 
+        turnstile_retry_used = False
         for candidate in candidates:
             for attempt in range(1, attempts + 1):
                 try:
@@ -1299,6 +1459,21 @@ class EpicGames:
                             candidate,
                         )
                         break
+
+                    if not await EpicGames._handle_cloudflare_turnstile(page, candidate):
+                        if attempt < attempts and not turnstile_retry_used:
+                            turnstile_retry_used = True
+                            logger.warning(
+                                "Retrying product navigation once after an unresolved Cloudflare "
+                                "challenge | title='{}' url='{}'",
+                                title,
+                                candidate,
+                            )
+                            continue
+                        await EpicGames._capture_purchase_debug(
+                            page, "cloudflare_turnstile_blocked", candidate
+                        )
+                        return False
 
                     return True
                 except TimeoutError as err:
@@ -2615,7 +2790,14 @@ class EpicGames:
         instant_claimed = 0
         failed_urls: List[str] = []
 
-        for promotion in promotions:
+        for index, promotion in enumerate(promotions):
+            if index > 0 or self._session_recovery_attempted:
+                if not await self._ensure_collection_session(
+                    page, reason=f"before claiming {promotion.title!r}"
+                ):
+                    failed_urls.extend(item.url for item in promotions[index:])
+                    break
+
             url = promotion.url
             game_title = promotion.title
             if not await self._goto_product_page(page, url, game_title):
@@ -2765,6 +2947,11 @@ class EpicGames:
                 failed_urls.append(url)
             # ------------------------------------------------------------
 
+        if failed_urls and not self._session_recovery_attempted and not self._session_recovery_failed:
+            await self._ensure_collection_session(
+                page, reason="after an unconfirmed product claim"
+            )
+
         return has_pending_cart_items, instant_claimed, failed_urls
 
     async def _ensure_cart_contains_only_free_items(self, page: Page) -> None:
@@ -2833,6 +3020,22 @@ class EpicGames:
             except (EpicUnsafeCheckoutError, EpicFreeGameRateLimitError):
                 raise
             except Exception as err:
+                if self._is_epic_login_redirect(self.page):
+                    if not await self._ensure_collection_session(
+                        self.page, reason="during cart checkout"
+                    ):
+                        raise RuntimeError(
+                            "Epic account session expired during cart checkout and could not "
+                            "be restored."
+                        ) from err
+                    logger.warning(
+                        "Epic session was restored during cart checkout; retrying the cart "
+                        "flow ({}/{})",
+                        attempt,
+                        max_attempts,
+                    )
+                    continue
+
                 last_error = err
                 logger.warning(
                     "Failed to complete cart purchase captcha | attempt={}/{} | err={!r}",
@@ -2858,6 +3061,24 @@ class EpicGames:
         )
         cart_claimed = False
 
+        if self._session_recovery_failed:
+            raise RuntimeError(
+                "Epic account session could not be verified or restored during collection; "
+                "remaining promotions were not submitted."
+            )
+
+        if has_cart_items and not await self._ensure_collection_session(
+            self.page, reason="before cart checkout"
+        ):
+            raise RuntimeError(
+                "Epic account session could not be verified or restored before cart checkout."
+            )
+
+        if self._session_recovery_failed:
+            raise RuntimeError(
+                "Epic account session could not be restored; cart checkout was stopped safely."
+            )
+
         if has_cart_items:
             await self._purchase_free_game()
             try:
@@ -2866,6 +3087,50 @@ class EpicGames:
                 cart_claimed = True
             except TimeoutError:
                 logger.warning("Failed to collect cart games")
+
+        if self._session_recovery_failed:
+            raise RuntimeError(
+                "Epic account session expired during collection and the bounded recovery "
+                "attempt did not restore it."
+            )
+
+        if self._session_recovered and failed_urls:
+            failed_url_set = set(failed_urls)
+            retry_promotions = [
+                promotion for promotion in promotions if promotion.url in failed_url_set
+            ]
+            if retry_promotions:
+                logger.warning(
+                    "Retrying {} unconfirmed promotion(s) once after Epic session recovery",
+                    len(retry_promotions),
+                )
+                retry_has_cart_items, retry_instant_claimed, retry_failed_urls = (
+                    await self.add_promotion_to_cart(self.page, retry_promotions)
+                )
+                instant_claimed += retry_instant_claimed
+                failed_urls = list(dict.fromkeys(retry_failed_urls))
+
+                if self._session_recovery_failed:
+                    raise RuntimeError(
+                        "Epic session expired again while retrying unconfirmed promotions; "
+                        "no second re-authentication will be attempted."
+                    )
+
+                if retry_has_cart_items:
+                    if not await self._ensure_collection_session(
+                        self.page, reason="before the recovered promotions' cart checkout"
+                    ):
+                        raise RuntimeError(
+                            "Epic account session could not be verified before retry cart "
+                            "checkout."
+                        )
+                    await self._purchase_free_game()
+                    try:
+                        await self.page.wait_for_url(URL_CART_SUCCESS)
+                        logger.success("Successfully collected retried cart promotions")
+                        cart_claimed = True
+                    except TimeoutError:
+                        logger.warning("Failed to confirm retried cart checkout")
 
         recovered_urls: list[str] = []
         if failed_urls:
