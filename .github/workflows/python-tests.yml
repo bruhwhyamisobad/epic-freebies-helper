@@ -22,7 +22,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: python-tests-${{ github.event.pull_request.number || github.ref }}
@@ -45,29 +45,7 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
-      - name: Resolve latest compatible dependencies
-        run: uv lock --upgrade
 
-      - name: Commit refreshed lockfile to the pull request branch
-        if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
-        env:
-          BRANCH_NAME: ${{ github.head_ref }}
-        run: |
-          set -euo pipefail
-          git fetch --no-tags origin "$BRANCH_NAME"
-          worktree="$RUNNER_TEMP/uv-lock-update"
-          git worktree add --detach "$worktree" FETCH_HEAD
-          cp uv.lock "$worktree/uv.lock"
-          git -C "$worktree" add uv.lock
-          if git -C "$worktree" diff --cached --quiet; then
-            echo "uv.lock is already current."
-          else
-            git -C "$worktree" -c user.name="github-actions[bot]" \
-              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
-              commit -m "Update compatible Python dependency lock"
-            git -C "$worktree" push origin "HEAD:refs/heads/$BRANCH_NAME"
-          fi
-          git worktree remove --force "$worktree"
 
       - name: Install locked project and development dependencies
         run: uv sync --locked --dev
