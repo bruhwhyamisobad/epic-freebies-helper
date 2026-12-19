@@ -2,13 +2,18 @@
 name = "epic-freebies-helper"
 version = "0.4.1"
 dependencies = [
-    "apscheduler>=3.11.0",
-    "pydantic-settings>=2.8.1",
+    "apscheduler>=3.11.3,<4",
+    "pydantic-settings>=2.16.4,<3",
     "hcaptcha-challenger[camoufox]>=0.19,<0.20",
-    "httpx>=0.28.1",
-    "pyotp>=2.9.0",
-    "browserforge>=1.2.4",
-    "cryptography>=46.0.7",
+    # Preserve the fingerprint API used by the current application.
+    "browserforge>=1.2.4,<2",
+    # The existing hCaptcha integration and application use Camoufox 0.4.x APIs.
+    "camoufox[geoip]>=0.4.11,<0.5",
+    # Camoufox 0.4.11's bundled Juggler is incompatible with Playwright 1.60+.
+    "playwright==1.58.0",
+    "httpx>=0.29.0,<1",
+    "pyotp>=2.12.5,<3",
+    "cryptography>=51.0.1,<52",
 ]
 requires-python = ">=3.12,<=3.13"
 authors = [
@@ -50,7 +55,7 @@ pythonpath = ["app"]
 
 [dependency-groups]
 dev = [
-    "black>=25.1.0",
-    "pytest>=8.3.5",
-    "ruff>=0.12.3",
+    "black>=26.10.1,<27",
+    "pytest>=9.2.0,<10",
+    "ruff>=0.17.8,<0.18",
 ]
