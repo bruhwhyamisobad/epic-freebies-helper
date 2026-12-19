@@ -939,7 +939,16 @@ class EpicGames:
             url,
         )
         deadline = time.monotonic() + timeout_seconds
+        passive_deadline = min(deadline, time.monotonic() + 5)
         checkbox_attempted = False
+
+        # Give managed challenges a chance to clear without interacting first.
+        while time.monotonic() < passive_deadline:
+            if not await EpicGames._is_cloudflare_turnstile_active(page):
+                logger.success("Cloudflare product-page verification cleared | url='{}'", url)
+                return True
+            with suppress(Exception):
+                await page.wait_for_timeout(500)
 
         while time.monotonic() < deadline:
             if not await EpicGames._is_cloudflare_turnstile_active(page):
