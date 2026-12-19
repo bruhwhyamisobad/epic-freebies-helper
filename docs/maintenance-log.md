@@ -1672,3 +1672,28 @@
   - 新增 RECORD_RETENTION_DAYS 和 RUNTIME_RETENTION_DAYS，默认均为 30 天，设为 0 可禁用对应清理。只清理录像、运行时调试文件、截图和 hCaptcha 缓存，不触碰浏览器用户配置目录、日志或加密会话归档；符号链接不会被跟随或删除。
   - 补充 URL 归一化、缓存淘汰、HTTP 客户端生命周期、保留策略和配置默认值的回归测试，并将相关模块加入 PR 的 Ruff 检查。
   - 按仓库 AGENTS.md 要求，本次未手动执行测试；交由 PR 自动工作流执行完整验证。
+
+## 2026-12-18
+
+### Recover Cloudflare product-page challenges and mid-collection Epic session expiry
+
+- Symptom:
+  - Cloudflare Turnstile interstitials on Epic product pages were treated like ordinary product-page failures.
+  - An Epic account session could expire after the initial order-history check, leaving later product claims or cart checkout unable to continue.
+  - The root environment example still selected the retired Gemini 2.5 Pro model, and the Docker environment template exposed four hCaptcha options that the installed dependency does not consume.
+- Root-cause judgment:
+  - Product navigation had no Turnstile detection or bounded verification wait.
+  - Order history was validated before collection, but the account session was not rechecked between promotions or before cart checkout.
+  - The four Docker variables are not supported AgentConfig fields and were silently ignored.
+- Changed files:
+  - `app/services/epic_games_service.py`
+  - `tests/test_product_discovery.py`
+  - `.env.example`
+  - `docker/.env`
+  - `docs/maintenance-log.md`
+- Result:
+  - Product navigation now waits for Cloudflare verification, makes at most one visible checkbox click per challenge attempt, retries the product navigation once, and skips the page if verification remains incomplete. It does not attempt to solve visual challenges.
+  - Collection revalidates the order-history session between promotions, before cart checkout, and after unconfirmed claims. A login redirect permits one full re-authentication; unconfirmed promotions are retried once after successful recovery. Existing free-item, zero-total, and non-free-cart safeguards remain in place.
+  - The Gemini example and override comment now use `gemini-3.8-flash`; the four ineffective Docker environment settings and their comments were removed.
+- Verification:
+  - Regression tests were added but not run, as required by `AGENTS.md`. The pull request's automated workflow is the permitted test and lint path.
