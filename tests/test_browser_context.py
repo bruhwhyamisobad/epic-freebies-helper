@@ -80,3 +80,22 @@ def test_camoufox_unknown_property_guard_drops_deprecated_keys_only(monkeypatch)
 
     assert "navigator.appCodeName" not in config
     assert received == {"screen.width": 1920, "navigator.userAgent": "Firefox"}
+
+
+
+def test_browser_video_recording_is_opt_in(monkeypatch, tmp_path):
+    from services import browser_context
+
+    record_dir = tmp_path / "record"
+    monkeypatch.setattr(browser_context.settings, "RECORD_VIDEO", False)
+    monkeypatch.setattr(browser_context, "RECORD_DIR", record_dir)
+
+    assert browser_context._video_recording_options() == {}
+    assert not record_dir.exists()
+
+    monkeypatch.setattr(browser_context.settings, "RECORD_VIDEO", True)
+    options = browser_context._video_recording_options()
+
+    assert options["record_video_dir"] == str(record_dir)
+    assert options["record_video_size"] == {"width": 1920, "height": 1080}
+    assert record_dir.is_dir()

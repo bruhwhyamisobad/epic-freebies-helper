@@ -67,7 +67,7 @@ class EpicSettings(AgentConfig):
         default="", description="Optional Gemini-compatible base URL override"
     )
 
-    GEMINI_MODEL: str = Field(default="gemini-2.5-pro", description="Gemini default model")
+    GEMINI_MODEL: str = Field(default="gemini-3.8-flash", description="Current GA multimodal Gemini default model")
 
     LLM_PROVIDER: str = Field(default="", description="Supported values: gemini, glm")
 
@@ -85,6 +85,9 @@ class EpicSettings(AgentConfig):
     )
     BROWSER_PROXY: SecretStr | None = Field(
         default=None, description="Optional HTTP(S) or SOCKS proxy URL shared by browser backends."
+    )
+    RECORD_VIDEO: bool = Field(
+        default=False, description="Record browser videos for troubleshooting; disabled by default."
     )
 
     EPIC_ACCOUNTS: SecretStr | None = Field(
@@ -114,12 +117,22 @@ class EpicSettings(AgentConfig):
         return super().create_cache_key(captcha_payload, request_type, prompt)
 
     ENABLE_APSCHEDULER: bool = Field(default=True)
-    TASK_TIMEOUT_SECONDS: int = Field(default=900)
+    TASK_TIMEOUT_SECONDS: int = Field(
+        default=1800,
+        ge=0,
+        description="Maximum seconds for one account's browser collection; 0 disables the cap.",
+    )
+    RECORD_RETENTION_DAYS: int = Field(
+        default=30,
+        ge=0,
+        description="Prune browser recordings older than N days; 0 keeps them forever.",
+    )
+    RUNTIME_RETENTION_DAYS: int = Field(
+        default=30,
+        ge=0,
+        description="Prune runtime screenshots and hCaptcha cache files older than N days; 0 keeps them forever.",
+    )
     AUTH_MAX_ATTEMPTS: int = Field(default=5, ge=3, le=8)
-    REDIS_URL: str = Field(default="redis://redis:6379/0")
-    CELERY_WORKER_CONCURRENCY: int = Field(default=1)
-    CELERY_TASK_TIME_LIMIT: int = Field(default=1200)
-    CELERY_TASK_SOFT_TIME_LIMIT: int = Field(default=900)
 
     @field_validator("GEMINI_API_KEY", mode="before")
     @classmethod

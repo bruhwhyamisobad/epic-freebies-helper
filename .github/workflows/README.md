@@ -81,7 +81,7 @@ WXPush 与 Telegram 相互独立、可同时启用；任一渠道发送失败都
 | `LLM_PROVIDER` | 建议设为 `gemini` |
 | `GEMINI_API_KEY` | Gemini API Key |
 | `GEMINI_BASE_URL` | 留空，走官方默认地址 |
-| `GEMINI_MODEL` | 可选，默认 `gemini-2.5-pro` |
+| `GEMINI_MODEL` | 可选，默认 `gemini-3.8-flash` |
 
 如果你使用 AiHubMix 这类 Gemini 兼容中转接口：
 
@@ -92,7 +92,7 @@ WXPush 与 Telegram 相互独立、可同时启用；任一渠道发送失败都
 | `LLM_PROVIDER` | 建议设为 `gemini` |
 | `GEMINI_API_KEY` | AiHubMix Key |
 | `GEMINI_BASE_URL` | 例如 `https://aihubmix.com` |
-| `GEMINI_MODEL` | 可选，默认 `gemini-2.5-pro` |
+| `GEMINI_MODEL` | 可选，默认 `gemini-3.8-flash` |
 
 如果你使用 GLM：
 

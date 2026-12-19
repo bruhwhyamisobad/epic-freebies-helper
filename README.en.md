@@ -102,6 +102,14 @@ If the Epic account uses authenticator-app 2FA, also configure:
 
 The workflow generates the current six-digit TOTP on the MFA page. Email codes, SMS codes, and Passkeys are not supported. Do not enter the currently displayed six-digit code as the Secret.
 
+To preserve the authenticated browser session between GitHub Actions runs, the repository must be **private** and you must also add this Secret:
+
+| Secret | Description |
+| --- | --- |
+| `EPIC_SESSION_ENCRYPTION_KEY` | A separately generated 256-bit encryption key (64 hexadecimal characters) |
+
+Generate a key locally with `python -c "import secrets; print(secrets.token_hex(32))"` and paste the output into the Secret. Keep it stable and do not reuse your Epic password or an API key. The workflow encrypts browser profiles before saving them to the dedicated `epic-session-state` branch. The first run creates the saved session; later runs restore it before launching the browser. If Epic expires or rejects a session, the helper can sign in again using the configured credentials. Changing or losing the encryption key makes the previously saved session unreadable.
+
 To receive Telegram claim summaries, optionally configure these Secrets:
 
 | Setting | Example value |
@@ -129,6 +137,8 @@ Optional settings:
 WXPush is independent from Telegram and both can be enabled at once. Because WeChat template title fields are limited (about 20 characters, no newlines), the WXPush title is a dense single-line summary carrying the key counts (for example `Epic 周免领取:新领2/共7款`, `Epic 周免领取:新领2 失败1` on partial failure, or `Epic 周免领取失败:<reason>` on total failure); the content carries the full plain-text game list (run status, weekly games, newly claimed games, and so on). WeChat native popups usually show only the first ~20 characters of the content — tap the template message to open the wxpush `/skin` page for the complete list. If your WeChat template's content field is a strict type, an over-long body can fail the whole send (logged only, never affecting the claim task); Telegram remains available for the full summary. WXPush delivery failures do not affect the claim task; when these settings are absent, the existing behavior is preserved.
 
 If shared cloud IP reputation causes unusually difficult hCaptcha challenges, you may optionally add a `BROWSER_PROXY` Secret. Supported forms are `http://username:password@host:port`, `https://...`, `socks4://...`, and `socks5://...`. Without it, browser networking is unchanged. Proxy quality, trust, and cost remain the user's responsibility.
+
+For troubleshooting, browser video recording is disabled by default. Set the `RECORD_VIDEO` Actions Variable to `true` to enable it for scheduled or manually triggered runs; leave it unset or set it to `false` for normal runs.
 
 If you also want to claim Epic's mobile (Android / iOS) weekly freebies, add these under `Variables`:
 
@@ -167,7 +177,7 @@ If you use the `official Gemini API`, use this set:
 | `LLM_PROVIDER` | gemini |
 | `GEMINI_API_KEY` | Your Gemini API key |
 | `GEMINI_BASE_URL` | leave empty |
-| `GEMINI_MODEL` | gemini-2.5-pro |
+| `GEMINI_MODEL` | gemini-3.8-flash |
 
 If you use a Gemini-compatible relay such as `AiHubMix`, use this set:
 
@@ -176,7 +186,7 @@ If you use a Gemini-compatible relay such as `AiHubMix`, use this set:
 | `LLM_PROVIDER` | gemini |
 | `GEMINI_API_KEY` | Your AiHubMix key |
 | `GEMINI_BASE_URL` | https://aihubmix.com |
-| `GEMINI_MODEL` | gemini-2.5-pro |
+| `GEMINI_MODEL` | gemini-3.8-flash |
 
 Notes:
 
@@ -187,7 +197,7 @@ Notes:
 - When you use the `official Gemini API`, leave `GEMINI_BASE_URL` empty so the SDK uses Google's default endpoint.
 - Only set `GEMINI_BASE_URL` when you use `AiHubMix` or another Gemini-compatible relay.
 - For `GLM`, `glm-4.6v` is the recommended starting value; `glm-4.6v-flash` can fail during peak traffic.
-- For `Gemini` / `AiHubMix`, `GEMINI_MODEL=gemini-2.5-pro` is the recommended starting value.
+- For `Gemini` / `AiHubMix`, `GEMINI_MODEL=gemini-3.8-flash` is the recommended starting value.
 - If `CHALLENGE_CLASSIFIER_MODEL`, `IMAGE_CLASSIFIER_MODEL`, `SPATIAL_POINT_REASONER_MODEL`, and `SPATIAL_PATH_REASONER_MODEL` are left empty, they automatically follow the active provider default, meaning `GLM_MODEL` or `GEMINI_MODEL`.
 - If you do not want to split models by task yet, leave all four override fields empty.
 - The `GLM` path does not require an extra `GEMINI_API_KEY`.
@@ -196,10 +206,10 @@ If you do want to override those four model fields explicitly, use values like t
 
 | Setting | GLM example | Gemini / AiHubMix example |
 | --- | --- | --- |
-| `CHALLENGE_CLASSIFIER_MODEL` | empty or `glm-4.6v` | empty or `gemini-2.5-pro` |
-| `IMAGE_CLASSIFIER_MODEL` | empty or `glm-4.6v` | empty or `gemini-2.5-pro` |
-| `SPATIAL_POINT_REASONER_MODEL` | empty or `glm-4.6v` | empty or `gemini-2.5-pro` |
-| `SPATIAL_PATH_REASONER_MODEL` | empty or `glm-4.6v` | empty or `gemini-2.5-pro` |
+| `CHALLENGE_CLASSIFIER_MODEL` | empty or `glm-4.6v` | empty or `gemini-3.8-flash` |
+| `IMAGE_CLASSIFIER_MODEL` | empty or `glm-4.6v` | empty or `gemini-3.8-flash` |
+| `SPATIAL_POINT_REASONER_MODEL` | empty or `glm-4.6v` | empty or `gemini-3.8-flash` |
+| `SPATIAL_PATH_REASONER_MODEL` | empty or `glm-4.6v` | empty or `gemini-3.8-flash` |
 
 ### Multi-account support (optional)
 
@@ -219,6 +229,15 @@ Example:
 user1@example.com:password1
 user2@example.com:password2
 user3@example.com:password3
+```
+
+You can also use a JSON array when accounts need different network routes. Each account may include an optional `proxy`; accounts without one continue to use the global `BROWSER_PROXY` Secret.
+
+```json
+[
+  {"email": "user1@example.com", "password": "password1", "proxy": "socks5://user:pass@proxy.example:1080"},
+  {"email": "user2@example.com", "password": "password2"}
+]
 ```
 
 Notes:
@@ -394,44 +413,40 @@ cd epic-freebies-helper
 
 ### 2. Edit the configuration
 
-The main entry is [`docker/docker-compose.yaml`](docker/docker-compose.yaml).
+Edit [`docker/.env`](docker/.env). Compose loads this file into the container, so put your
+Epic credentials and model API key there. Set `EPIC_TOTP_SECRET` only when using authenticator
+app two-factor authentication. For multiple accounts, `EPIC_ACCOUNTS` accepts the existing
+one-account-per-line format or the JSON format documented in the multi-account section.
 
-GLM example:
+For GLM, set:
 
-```yaml
-environment:
-  - LLM_PROVIDER=glm
-  - GLM_API_KEY=your_glm_key
-  - GLM_BASE_URL=https://open.bigmodel.cn/api/paas/v4
-  - GLM_MODEL=glm-4.6v
+```dotenv
+LLM_PROVIDER=glm
+GLM_API_KEY=your_glm_key
+GLM_BASE_URL=https://open.bigmodel.cn/api/paas/v4
+GLM_MODEL=glm-4.6v
 ```
 
-Official Gemini API example:
+For the official Gemini API, set:
 
-```yaml
-environment:
-  - LLM_PROVIDER=gemini
-  - GEMINI_API_KEY=your_gemini_key
-  - GEMINI_BASE_URL=
-  - GEMINI_MODEL=gemini-2.5-pro
+```dotenv
+LLM_PROVIDER=gemini
+GEMINI_API_KEY=your_gemini_key
+GEMINI_BASE_URL=
+GEMINI_MODEL=gemini-3.8-flash
 ```
 
-AiHubMix example:
-
-```yaml
-environment:
-  - LLM_PROVIDER=gemini
-  - GEMINI_API_KEY=your_key
-  - GEMINI_BASE_URL=https://aihubmix.com
-  - GEMINI_MODEL=gemini-2.5-pro
-```
+For AiHubMix, set `GEMINI_BASE_URL=https://aihubmix.com`.
 
 ### 3. Start the stack
 
 ```bash
+cd docker
 docker compose up -d --build
 ```
 
+The Compose file builds the image from the checked-out source. Runtime browser profiles and
+session data stay in the mounted `docker/volumes` directory and are excluded from the image.
 ---
 
 ## Additional Documentation

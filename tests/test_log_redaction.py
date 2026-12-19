@@ -82,3 +82,26 @@ def test_redact_sensitive_text_masks_inline_proxy_and_telegram_urls():
     assert "999999:AbCdEfGh" not in redacted
     assert "socks5://alice:***@127.0.0.1:1080" in redacted
     assert "https://api.telegram.org/bot***/sendMessage" in redacted
+
+
+
+def test_init_log_reconfigures_legacy_console_as_utf8(monkeypatch):
+    class LegacyConsole:
+        def __init__(self):
+            self.options = None
+
+        def reconfigure(self, **kwargs):
+            self.options = kwargs
+
+    console = LegacyConsole()
+    monkeypatch.setattr(sys, "stdout", console)
+    monkeypatch.setattr(logger, "remove", lambda: None)
+    monkeypatch.setattr(logger, "configure", lambda **kwargs: None)
+    monkeypatch.setattr(logger, "add", lambda *args, **kwargs: None)
+
+    init_log()
+
+    assert console.options == {
+        "encoding": "utf-8",
+        "errors": "backslashreplace",
+    }

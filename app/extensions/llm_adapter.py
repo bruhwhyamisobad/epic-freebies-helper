@@ -10,12 +10,32 @@ from typing import Any
 
 import httpx
 from hcaptcha_challenger.models import ChallengeTypeEnum, RequestType
+from extensions.http_client import get_async_client
 from loguru import logger
 from pydantic import BaseModel
 
 CHALLENGE_TYPE_VALUES = frozenset(member.value for member in ChallengeTypeEnum)
 REQUEST_TYPE_VALUES = frozenset(member.value for member in RequestType)
 KNOWN_CHALLENGE_TYPES = CHALLENGE_TYPE_VALUES | REQUEST_TYPE_VALUES
+
+_MAX_UPLOAD_CACHE_ENTRIES = 64
+
+
+def _store_bounded_upload(storage: dict[str, Any], key: str, value: Any) -> None:
+    """Store an upload and evict the oldest entry when the cache reaches its cap."""
+    storage[key] = value
+    while len(storage) > _MAX_UPLOAD_CACHE_ENTRIES:
+        del storage[next(iter(storage))]
+
+
+def _normalize_gemini_base_url(base_url: str) -> str:
+    """Normalize Gemini API roots without altering generic compatible relay URLs."""
+    normalized = (base_url or "").rstrip("/")
+    if normalized.endswith("/v1"):
+        normalized = normalized[:-3]
+    if normalized and "aihubmix" in normalized.casefold() and not normalized.endswith("/gemini"):
+        normalized = f"{normalized}/gemini"
+    return normalized
 
 CHALLENGE_PROMPT_ALIASES = (
     "challenge_prompt",
@@ -124,6 +144,24 @@ def _guess_mime_type(file: Any) -> str:
         candidate = str(file)
     guessed, _ = mimetypes.guess_type(candidate)
     return guessed or "image/png"
+
+
+def _strip_reasoning(text: str) -> str:
+    """Remove inline GLM reasoning blocks before parsing the visible response."""
+    reasoning_tags = r"think|thinking|reasoning|analysis"
+    without_closed_blocks = re.sub(
+        rf"<({reasoning_tags})\b[^>]*>.*?</\1\s*>",
+        "",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    without_unclosed_tail = re.sub(
+        rf"<(?:{reasoning_tags})\b[^>]*>[\s\S]*$",
+        "",
+        without_closed_blocks,
+        flags=re.IGNORECASE,
+    )
+    return without_unclosed_tail.strip()
 
 
 def _extract_json_payload(text: str) -> dict[str, Any]:
@@ -1052,7 +1090,9 @@ class _GLMAsyncFiles:
         content = _load_binary(file)
         uri = f"glm-local://{id(content)}"
         mime_type = kwargs.get("mime_type") or _guess_mime_type(file)
-        self._storage[uri] = {"content": content, "mime_type": mime_type}
+        _store_bounded_upload(
+            self._storage, uri, {"content": content, "mime_type": mime_type}
+        )
         return _UploadedFile(uri=uri, mime_type=mime_type)
 
 
@@ -1101,6 +1141,21 @@ class _GLMAsyncModels:
         system_instruction = getattr(config, "system_instruction", None)
         if system_instruction:
             system_messages.append(str(system_instruction))
+
+        response_schema = getattr(config, "response_schema", None)
+        if isinstance(response_schema, type) and issubclass(response_schema, BaseModel):
+            schema_json = json.dumps(
+                response_schema.model_json_schema(),
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            system_messages.append(
+                "Return exactly one JSON object that conforms to the complete schema below. "
+                "Use the exact property names and types, include every required field, and do "
+                "not add fields that are not allowed by the schema. Do not include Markdown "
+                "fences or explanatory text. JSON Schema:\n"
+                + schema_json
+            )
 
         for content in _ensure_list(contents):
             role = getattr(content, "role", None) or "user"
@@ -1158,14 +1213,14 @@ class _GLMAsyncModels:
         content = message.get("content")
 
         if isinstance(content, str):
-            return content.strip()
+            return _strip_reasoning(content)
 
         if isinstance(content, list):
             parts = []
             for item in content:
                 if isinstance(item, dict) and item.get("type") == "text":
                     parts.append(item.get("text", ""))
-            return "\n".join(parts).strip()
+            return _strip_reasoning("\n".join(parts))
 
         raise ValueError("GLM response content is empty")
 
@@ -1247,20 +1302,23 @@ class _GLMAsyncModels:
         }
 
         request_timeout = float(self._settings.GLM_REQUEST_TIMEOUT_SECONDS)
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(request_timeout, connect=min(30.0, request_timeout))
-        ) as client:
-            try:
-                response = await client.post(endpoint, headers=headers, json=payload)
-            except httpx.TimeoutException as err:
-                raise TimeoutError(
-                    f"GLM request timed out after {request_timeout:g} seconds "
-                    f"({type(err).__name__})"
-                ) from err
-            if response.is_error:
-                self._log_glm_error(response)
-                response.raise_for_status()
-            data = response.json()
+        client = await get_async_client()
+        try:
+            response = await client.post(
+                endpoint,
+                headers=headers,
+                json=payload,
+                timeout=httpx.Timeout(request_timeout, connect=min(30.0, request_timeout)),
+            )
+        except httpx.TimeoutException as err:
+            raise TimeoutError(
+                f"GLM request timed out after {request_timeout:g} seconds "
+                f"({type(err).__name__})"
+            ) from err
+        if response.is_error:
+            self._log_glm_error(response)
+            response.raise_for_status()
+        data = response.json()
 
         text = _normalize_glm_response_text(self._extract_text(data))
         parsed = self._parse_response(text, config)
@@ -1308,12 +1366,8 @@ def apply_gemini_patch(settings: Any):
         def new_init(self, *args, **kwargs):
             kwargs["api_key"] = settings.GEMINI_API_KEY.get_secret_value()
 
-            base_url = settings.GEMINI_BASE_URL.rstrip("/")
+            base_url = _normalize_gemini_base_url(settings.GEMINI_BASE_URL)
             if base_url:
-                if base_url.endswith("/v1"):
-                    base_url = base_url[:-3]
-                if not base_url.endswith("/gemini"):
-                    base_url = f"{base_url}/gemini"
 
                 kwargs["http_options"] = types.HttpOptions(base_url=base_url)
                 logger.info(
@@ -1330,7 +1384,7 @@ def apply_gemini_patch(settings: Any):
         async def patched_upload(self_files, file, **kwargs):
             content = _load_binary(file)
             file_id = f"bypass_{id(content)}"
-            file_cache[file_id] = content
+            _store_bounded_upload(file_cache, file_id, content)
             return types.File(name=file_id, uri=file_id, mime_type=_guess_mime_type(file))
 
         orig_generate = genai.models.AsyncModels.generate_content

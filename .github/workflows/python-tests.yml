@@ -1,0 +1,93 @@
+name: Python Tests
+
+on:
+  pull_request:
+    paths:
+      - "app/**"
+      - "tests/**"
+      - "scripts/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/python-tests.yml"
+  push:
+    branches:
+      - master
+    paths:
+      - "app/**"
+      - "tests/**"
+      - "scripts/**"
+      - "pyproject.toml"
+      - "uv.lock"
+      - ".github/workflows/python-tests.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: python-tests-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pytest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.12
+
+
+
+      - name: Install locked project and development dependencies
+        run: uv sync --locked --dev
+
+      - name: Validate Docker Compose configuration
+        working-directory: docker
+        run: docker compose config --quiet
+
+      - name: Lint changed Python modules and tests
+        run: >
+          uv run --locked ruff check
+          app/accounts.py
+          app/deploy.py
+          app/services/playwright_visibility.py
+          app/services/epic_authorization_service.py
+          app/services/epic_totp_service.py
+          app/services/session_persistence.py
+          app/extensions/cleanup.py
+          app/extensions/hcaptcha_runtime.py
+          app/extensions/http_client.py
+          app/extensions/llm_adapter.py
+          app/services/epic_games_service.py
+          app/settings.py
+          app/utils.py
+          tests/test_accounts.py
+          tests/test_deployment_config.py
+          tests/test_epic_authorization_service.py
+          tests/test_login_visibility.py
+          tests/test_log_redaction.py
+          tests/test_session_persistence.py
+          tests/test_checkout_state_machine.py
+          tests/test_cleanup.py
+          tests/test_deploy_scheduler.py
+          tests/test_deploy_timeout.py
+          tests/test_glm_adapter.py
+          tests/test_hcaptcha_runtime.py
+          tests/test_http_client.py
+          tests/test_mobile_and_session.py
+          tests/test_product_discovery.py
+          tests/test_promotions_parser.py
+          tests/test_settings_config.py
+
+      - name: Run test suite
+        run: uv run --locked pytest -q
+

@@ -1607,3 +1607,115 @@
 - 根因判断：移动端服务直接读取进程环境，应用的 `.env` 设置加载不会导出这两个开关；商店安装支持地区也不能直接用于判断具体商品的领取资格。
 - 改动文件：`README.md`、`README.en.md`、`.env.example`、`docs/maintenance-log.md`。
 - 处理结果：说明 Actions Variables 和本地进程环境的设置方式，以及两个开关默认关闭、不同平台需分别领取。iOS 地区说明改为引用 Epic 官方页面，建议用户先核实自己账号的领取资格。只改文档和配置注释，未改变运行逻辑；静态核对配置名及命令，未执行领取或测试。
+
+
+### 2026-12-16 收紧 checkout 验证、Epic 账号选择与常驻调度恢复
+
+- 现象：
+  - checkout hCaptcha 求解失败后，如果挑战弹窗随后消失，旧逻辑仍可能仅凭页面回到 checkout 就把安全校验判为成功。
+  - 订单历史接口在登录态过期时可能跳转到 Epic 登录或账号选择页；原逻辑只解析页面内容，没有完成账号交接或验证最终页面。
+  - 保存账号列表中存在多个账号时，旧逻辑可能在邮箱或域名筛选后仍点击第一项，存在领取到错误账号的风险。
+  - Docker 常驻调度模式的首次领取如果临时失败，会在 APScheduler 启动前直接退出，后续计划任务无法重试。
+  - 浏览器驱动已经断开时，checkout 异常处理中的截图、弹窗处理、领取状态检查或最终复核还可能再次抛错，放大成整轮任务失败。
+- 根因判断：
+  - checkout 安全校验没有把 solver 的明确成功信号与弹窗消失绑定。
+  - 账号选择缺少对遮罩邮箱的精确匹配和唯一候选约束；订单历史探针也没有限制最终 host/path。
+  - `deploy()` 将首次执行放在 scheduler 初始化之前且未区分常驻部署与 one-shot 运行。
+  - checkout 异常恢复流程未隔离浏览器断开后可能出现的二次异常。
+- 改动文件：
+  - `app/services/epic_games_service.py`
+  - `app/services/epic_authorization_service.py`
+  - `app/deploy.py`
+  - `tests/test_checkout_state_machine.py`
+  - `tests/test_order_history.py`
+  - `tests/test_deploy_scheduler.py`
+  - `docs/maintenance-log.md`
+- 处理结果：
+  - checkout 安全校验只有在 hCaptcha solver 明确返回成功，或订单状态被独立确认已领取时才会接受清除结果；连续三次求解失败会提前放弃当前游戏，不再把失败误报成通过。
+  - 保存账号选择支持常见遮罩邮箱格式，但只在恰好一个可见账号匹配当前活动账号邮箱时点击；无法唯一匹配时要求人工处理，不再回退点击第一项。全遮罩本地部分不会被当作匹配证据。
+  - 认证服务和领取服务复用同一订单历史探针，完成 `/id/login` 与 `/id/login/switch-account` 交接，并校验最终 Epic host、固定订单历史路径以及 JSON `orders` 列表。
+  - checkout 异常恢复将截图和二次页面操作改为 best-effort；浏览器断开时返回当前游戏失败，不再中断后续处理。同时继续传播 Epic 速率限制和不安全 checkout 异常，保留原有零金额与购物车保护。
+  - APScheduler 启用时，即时首次领取失败只记录错误并继续启动计划任务；禁用 scheduler 的 one-shot 运行仍抛出异常，GitHub Actions 不会把失败任务报告成成功。
+  - 根据仓库规则，本次未执行测试；PR 自动检查将负责运行项目已有的测试和 lint 工作流。
+
+
+### 2026-12-16 优化 LLM 连接复用、上传缓存与运行产物保留
+
+- 现象：
+  - 自定义 Gemini relay 地址会被无条件追加 /gemini，可能破坏不使用该路径的兼容网关。
+  - Gemini 和 GLM 上传缓存只增不减，长时间运行的 APScheduler 进程会持续保留已上传图像字节。
+  - GLM 每次模型请求都创建并关闭一个新的 HTTPX 客户端，无法复用 TCP/TLS keep-alive 连接。
+  - Docker 持久化卷中的旧录像、调试截图和 hCaptcha 缓存没有保留期限，可能长期累积。
+- 根因判断：
+  - Gemini URL 规则没有区分 AiHubMix 与其他自定义 relay。
+  - 两种 LLM 文件上传适配器没有限制进程内缓存大小。
+  - GLM 请求把客户端生命周期绑定在单次 generate_content 调用中。
+  - 运行时目录缺少基于文件修改时间的清理逻辑和可配置保留天数。
+- 改动文件：
+  - app/extensions/llm_adapter.py
+  - app/extensions/http_client.py
+  - app/extensions/cleanup.py
+  - app/settings.py
+  - app/deploy.py
+  - .env.example
+  - tests/test_glm_adapter.py
+  - tests/test_http_client.py
+  - tests/test_cleanup.py
+  - tests/test_settings_config.py
+  - tests/test_deploy_scheduler.py
+  - .github/workflows/python-tests.yml
+  - docs/maintenance-log.md
+- 处理结果：
+  - Gemini 仅对 AiHubMix 自动补充 /gemini；其他自定义 API 根地址保持原样，并保留已有 /v1 归一化行为。
+  - Gemini 与 GLM 上传缓存统一限制为 64 项，超出时按 FIFO 删除最早的字节缓存。
+  - GLM 复用进程级 HTTPX AsyncClient，连接池上限为 30 条连接、最多保留 10 条 keep-alive 连接；每次请求仍使用原有 GLM_REQUEST_TIMEOUT_SECONDS。单次运行结束或 APScheduler 关闭时释放客户端。
+  - 新增 RECORD_RETENTION_DAYS 和 RUNTIME_RETENTION_DAYS，默认均为 30 天，设为 0 可禁用对应清理。只清理录像、运行时调试文件、截图和 hCaptcha 缓存，不触碰浏览器用户配置目录、日志或加密会话归档；符号链接不会被跟随或删除。
+  - 补充 URL 归一化、缓存淘汰、HTTP 客户端生命周期、保留策略和配置默认值的回归测试，并将相关模块加入 PR 的 Ruff 检查。
+  - 按仓库 AGENTS.md 要求，本次未手动执行测试；交由 PR 自动工作流执行完整验证。
+
+## 2026-12-18
+
+### Recover Cloudflare product-page challenges and mid-collection Epic session expiry
+
+- Symptom:
+  - Cloudflare Turnstile interstitials on Epic product pages were treated like ordinary product-page failures.
+  - An Epic account session could expire after the initial order-history check, leaving later product claims or cart checkout unable to continue.
+  - The root environment example still selected the retired Gemini 2.5 Pro model, and the Docker environment template exposed four hCaptcha options that the installed dependency does not consume.
+- Root-cause judgment:
+  - Product navigation had no Turnstile detection or bounded verification wait.
+  - Order history was validated before collection, but the account session was not rechecked between promotions or before cart checkout.
+  - The four Docker variables are not supported AgentConfig fields and were silently ignored.
+- Changed files:
+  - `app/services/epic_games_service.py`
+  - `tests/test_product_discovery.py`
+  - `.env.example`
+  - `docker/.env`
+  - `docs/maintenance-log.md`
+- Result:
+  - Product navigation first allows a five-second passive clearance window, then makes at most one visible checkbox click per challenge attempt, retries the product navigation once, and skips the page if verification remains incomplete. It does not attempt to solve visual challenges.
+  - Collection revalidates the order-history session between promotions, before cart checkout, and after unconfirmed claims. A login redirect permits one full re-authentication; unconfirmed promotions are retried once after successful recovery. Existing free-item, zero-total, and non-free-cart safeguards remain in place.
+  - The Gemini example and override comment now use `gemini-3.8-flash`; the four ineffective Docker environment settings and their comments were removed.
+- Verification:
+  - Regression tests were added but not run, as required by `AGENTS.md`. The pull request's automated workflow is the permitted test and lint path.
+
+
+### 2026-12-18 Refresh compatible Python dependencies
+
+- Symptom:
+  - The project dependency lockfile still contained older releases of the HTTP client, settings library, cryptography, scheduler, and development tools.
+  - Blindly upgrading the browser stack would break the application's current fingerprint and Camoufox integration APIs.
+- Root-cause judgment:
+  - The project uses uv with pyproject.toml for dependency constraints and uv.lock for exact resolved versions.
+  - BrowserForge 2.x and Camoufox 0.5.x are API-incompatible with the current application and hCaptcha integration; Camoufox 0.4.11 also requires a compatible Playwright release.
+  - Ruff 0.17 adds new default lint rules, which surfaced legacy findings unrelated to this dependency refresh.
+- Changed files:
+  - pyproject.toml
+  - uv.lock
+  - docker/Dockerfile
+  - .github/workflows/python-tests.yml
+  - docs/maintenance-log.md
+- Result:
+  - Updated APScheduler to 3.11.3, pydantic-settings to 2.16.4, HTTPX to 0.29.0, PyOTP to 2.12.5, cryptography to 51.0.1, Black to 26.12.0, pytest to 9.2.0, and Ruff to 0.17.8; compatible transitive dependencies were resolved with uv.
+  - Kept hcaptcha-challenger at 0.19.0, BrowserForge at 1.2.4, and Camoufox at 0.4.11 to preserve the currently used APIs. Pinned Playwright to 1.58.0 and aligned the Docker Playwright image to the same version.
+  - Explicitly pinned Ruff lint selection to its original E4/E7/E9/F baseline so a Ruff upgrade does not silently introduce a large, unrelated cleanup requirement.
+  - Regenerated the lockfile with uv lock --upgrade; uv sync --locked --dev completed in CI. The pull-request workflow will run the full tests and lint checks against the refreshed lockfile.

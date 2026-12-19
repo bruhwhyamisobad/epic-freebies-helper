@@ -21,11 +21,18 @@ from apscheduler.triggers.cron import CronTrigger
 from loguru import logger
 from pytz import timezone
 
-from accounts import get_epic_accounts_raw, mask_email, parse_multi_accounts, swap_account
+from accounts import (
+    get_epic_accounts_raw,
+    mask_email,
+    parse_multi_accounts_with_proxy,
+    swap_account,
+)
 from services.epic_authorization_service import EpicAuthorization
 from services.browser_context import open_browser_context, resolve_headless_mode
 from services.epic_collection_summary_service import collect_epic_games_with_summary
 from services.epic_games_service import EpicAgent, EpicFreeGameRateLimitError
+from extensions.cleanup import prune_old_files
+from extensions.http_client import close_async_client
 from services.telegram_notification_service import (
     failure_summary_from_exception,
     send_collection_summary_to_telegram,
@@ -35,8 +42,14 @@ from services.wxpush_notification_service import (
     send_collection_summary_to_wxpush,
     wxpush_notifications_enabled,
 )
-from settings import LOG_DIR
-from settings import settings
+from settings import (
+    HCAPTCHA_DIR,
+    LOG_DIR,
+    RECORD_DIR,
+    RUNTIME_DIR,
+    SCREENSHOTS_DIR,
+    settings,
+)
 from utils import init_log
 
 # Initialize logging configuration for runtime, error, and serialization logs
@@ -64,6 +77,19 @@ def _is_free_game_rate_limit_error(err: Exception) -> bool:
     return False
 
 
+def _prune_old_artifacts() -> None:
+    """Trim old recordings, screenshots, runtime captures, and hCaptcha caches."""
+    targets = (
+        (RECORD_DIR, settings.RECORD_RETENTION_DAYS),
+        (RUNTIME_DIR, settings.RUNTIME_RETENTION_DAYS),
+        (SCREENSHOTS_DIR, settings.RUNTIME_RETENTION_DAYS),
+        (HCAPTCHA_DIR, settings.RUNTIME_RETENTION_DAYS),
+    )
+    for directory, retention_days in targets:
+        with suppress(Exception):
+            prune_old_files(directory, retention_days)
+
+
 @logger.catch(reraise=True)
 async def execute_browser_tasks(headless: bool | str = True, *, collect_summary: bool = False):
     """
@@ -76,8 +102,9 @@ async def execute_browser_tasks(headless: bool | str = True, *, collect_summary:
         headless: Whether to run browser in headless mode
     """
     logger.info("[Step 1/3] Launching browser context...")
+    _prune_old_artifacts()
 
-    # Configure browser with anti-detection features and video recording
+    # Configure browser with anti-detection features; video recording is opt-in
     async with open_browser_context(headless=headless) as browser:
         # Initialize or reuse existing browser page
         page = browser.pages[0] if browser.pages else await browser.new_page()
@@ -120,6 +147,34 @@ async def _deliver_collection_summary(summary, *, account_label: str | None = No
         await send_collection_summary_to_wxpush(summary, account_label=account_label)
 
 
+async def _execute_browser_tasks_with_timeout(
+    headless: bool | str = True,
+    *,
+    collect_summary: bool = False,
+    account_label: str | None = None,
+):
+    """Bound one account's browser collection; zero disables the application-level cap."""
+    timeout_seconds = settings.TASK_TIMEOUT_SECONDS
+    if timeout_seconds is None or timeout_seconds <= 0:
+        return await execute_browser_tasks(
+            headless=headless, collect_summary=collect_summary
+        )
+
+    try:
+        return await asyncio.wait_for(
+            execute_browser_tasks(headless=headless, collect_summary=collect_summary),
+            timeout=timeout_seconds,
+        )
+    except asyncio.TimeoutError as err:
+        account = f" | account={account_label}" if account_label else ""
+        message = (
+            f"Epic collection exceeded TASK_TIMEOUT_SECONDS={timeout_seconds}s{account}; "
+            "the current account was aborted and a later scheduled run can retry."
+        )
+        logger.error(message)
+        raise TimeoutError(message) from err
+
+
 async def execute_browser_tasks_with_notification(
     headless: bool | str = True, *, account_label: str | None = None
 ) -> str | None:
@@ -150,8 +205,10 @@ async def execute_browser_tasks_with_notification(
         logger.debug("Notification channel(s) enabled: {}", ", ".join(enabled_channels))
 
     try:
-        summary = await execute_browser_tasks(
-            headless=headless, collect_summary=notifications_enabled
+        summary = await _execute_browser_tasks_with_timeout(
+            headless=headless,
+            collect_summary=notifications_enabled,
+            account_label=account_label,
         )
     except Exception as err:
         # Notify first, then decide whether this failure is a rate limit — the
@@ -174,15 +231,16 @@ async def execute_browser_tasks_with_notification(
 
 
 async def execute_multiple_accounts(
-    accounts: list[tuple[str, str]], headless: bool | str = True
+    accounts: list[tuple[str, str, str | None]], headless: bool | str = True
 ) -> None:
     """Run collection for an explicitly enabled, fully valid multi-account list."""
     total = len(accounts)
+    default_proxy = settings.BROWSER_PROXY
     succeeded = 0
     rate_limited_accounts: list[str] = []
     failed_accounts: list[str] = []
 
-    for index, (email, password) in enumerate(accounts, 1):
+    for index, (email, password, account_proxy) in enumerate(accounts, 1):
         masked_email = mask_email(email)
         logger.info("=" * 60)
         logger.info("Processing account {}/{}: {}", index, total, masked_email)
@@ -190,7 +248,12 @@ async def execute_multiple_accounts(
 
         try:
             # Swap active credentials so user_data_dir and login use this account.
-            swap_account(email, password)
+            swap_account(
+                email,
+                password,
+                proxy=account_proxy,
+                default_proxy=default_proxy,
+            )
             outcome = await execute_browser_tasks_with_notification(
                 headless=headless, account_label=masked_email
             )
@@ -247,7 +310,7 @@ async def _run_accounts(headless: bool | str = True) -> None:
         await execute_browser_tasks_with_notification(headless=headless)
         return
 
-    accounts, invalid_lines = parse_multi_accounts(raw)
+    accounts, invalid_lines = parse_multi_accounts_with_proxy(raw)
 
     if not accounts:
         email = (settings.EPIC_EMAIL or "").strip()
@@ -321,12 +384,25 @@ async def deploy():
         logger.error(configuration_error)
         raise RuntimeError(configuration_error)
 
-    # Execute an immediate collection task (single- or multi-account)
-    await _run_accounts(headless=headless)
+    # A failed initial run must not prevent a long-running Docker deployment
+    # from starting APScheduler. One-shot runs still fail normally.
+    try:
+        await _run_accounts(headless=headless)
+    except Exception as err:
+        if not settings.ENABLE_APSCHEDULER:
+            with suppress(Exception):
+                await close_async_client()
+            raise
+        logger.error(
+            "Initial collection failed; APScheduler will retry at the next scheduled run | err={!r}",
+            err,
+        )
 
     # Skip scheduler setup if disabled in configuration
     if not settings.ENABLE_APSCHEDULER:
         logger.debug("Scheduler is disabled, deployment completed")
+        with suppress(Exception):
+            await close_async_client()
         return
 
     # Initialize and configure async scheduler
@@ -367,27 +443,31 @@ async def deploy():
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
 
-    # Start scheduler and log status information
-    scheduler.start()
-    logger.debug("Epic Games scheduler started successfully")
-    logger.debug(f"Current time: {datetime.now(TIMEZONE).strftime('%Y-%m-%d %H:%M:%S %Z')}")
-
-    # Log next execution times for all scheduled jobs
-    for j in scheduler.get_jobs():
-        if next_run := j.next_run_time:
-            logger.debug(
-                f"Next execution scheduled: {next_run.strftime('%Y-%m-%d %H:%M:%S %Z')} (job_id: {j.id})"
-            )
-
-    # Keep scheduler running until shutdown signal received
-    logger.debug("Scheduler is running, send SIGINT or SIGTERM to stop gracefully")
+    # Keep the shared HTTP client alive during scheduled runs and close it
+    # after the scheduler exits or startup fails.
     try:
-        await shutdown_event.wait()
-    except (KeyboardInterrupt, SystemExit):
-        pass
+        scheduler.start()
+        logger.debug("Epic Games scheduler started successfully")
+        logger.debug(f"Current time: {datetime.now(TIMEZONE).strftime('%Y-%m-%d %H:%M:%S %Z')}")
+
+        # Log next execution times for all scheduled jobs
+        for j in scheduler.get_jobs():
+            if next_run := j.next_run_time:
+                logger.debug(
+                    f"Next execution scheduled: {next_run.strftime('%Y-%m-%d %H:%M:%S %Z')} (job_id: {j.id})"
+                )
+
+        logger.debug("Scheduler is running, send SIGINT or SIGTERM to stop gracefully")
+        try:
+            await shutdown_event.wait()
+        except (KeyboardInterrupt, SystemExit):
+            pass
     finally:
-        scheduler.shutdown(wait=True)
-        logger.success("Scheduler stopped gracefully")
+        with suppress(Exception):
+            scheduler.shutdown(wait=True)
+        with suppress(Exception):
+            await close_async_client()
+    logger.success("Scheduler stopped gracefully")
 
 
 if __name__ == '__main__':

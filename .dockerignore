@@ -36,6 +36,7 @@ env/
 *.log
 logs/
 app/logs/
+app/volumes/
 
 # 构建产物
 dist/

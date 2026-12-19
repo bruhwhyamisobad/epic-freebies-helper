@@ -11,6 +11,7 @@ import time
 from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any, List
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 from hcaptcha_challenger.agent import AgentV
@@ -23,10 +24,15 @@ from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 from tenacity import retry, retry_if_exception_type, stop_after_attempt
 
 from extensions.diagnostics import sanitize_diagnostic_html, sanitize_diagnostic_text
-from extensions.hcaptcha_runtime import detach_agent_listener, wait_for_challenge_signal
+from extensions.http_client import get_async_client
+from extensions.hcaptcha_runtime import (
+    create_challenge_agent,
+    detach_agent_listener,
+    wait_for_challenge_signal,
+)
 from models import OrderItem, Order
 from models import PromotionGame
-from services.epic_authorization_service import EpicManualActionRequiredError
+from services.epic_authorization_service import EpicAuthorization, EpicManualActionRequiredError
 from settings import settings, RUNTIME_DIR
 
 try:
@@ -46,6 +52,18 @@ URL_PROMOTIONS = "https://store-site-backend-static.ak.epicgames.com/freeGamesPr
 URL_PRODUCT_PAGE = "https://store.epicgames.com/en-US/p/"
 URL_PRODUCT_BUNDLES = "https://store.epicgames.com/en-US/bundles/"
 URL_ORDER_HISTORY = "https://www.epicgames.com/account/v2/payment/ajaxGetOrderHistory"
+SEL_FREE_NOW_CARD = 'a:has(span:text-is("Free Now"))'
+SEL_PAGE_NOT_FOUND = "h1:has-text('Page Not Found')"
+SEL_PAYMENT_ERROR = ".payment__errors, [id^='talon_error_container']"
+SEL_PARENTAL_PIN = ".payment-pin-code"
+REGION_BLOCK_PATTERN = re.compile(
+    r"(?:unavailable|isn't available|not available) in your region", re.IGNORECASE
+)
+CHECKOUT_ERROR_PATTERN = re.compile(
+    r"unable to download any more free games|you must complete the captcha"
+    r"|an error occurred during checkout|we couldn't confirm your purchase",
+    re.IGNORECASE,
+)
 PURCHASE_IFRAME_SELECTOR = (
     "//iframe[contains(@id, 'webPurchaseContainer') or contains(@src, 'purchase')]"
 )
@@ -115,8 +133,62 @@ PROMOTIONS_TIMEOUT = 20.0
 PROMOTIONS_ATTEMPTS = 3
 PROMOTIONS_RETRY_DELAY = 2.0
 CAPTCHA_PROGRESS_POLL_INTERVAL = 1.5
+TURNSTILE_FRAME_SELECTOR = 'iframe[src*="challenges.cloudflare.com"]'
+TURNSTILE_RESPONSE_SELECTOR = (
+    'input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]'
+)
+CLOUDFLARE_CHALLENGE_SELECTORS = (
+    "#challenge-running",
+    "#challenge-stage",
+    "#challenge-form",
+    ".cf-browser-verification",
+)
 _SLUG_RE = re.compile(r"[\w.~-]+(?:/[\w.~-]+)*")
 PurchaseContainer = FrameLocator | Frame | Page
+
+
+def alternate_product_url(url: str) -> str | None:
+    """Return the same product slug under Epic's alternate product-page route."""
+    if url.startswith(URL_PRODUCT_PAGE):
+        return f"{URL_PRODUCT_BUNDLES}{url[len(URL_PRODUCT_PAGE):]}"
+    if url.startswith(URL_PRODUCT_BUNDLES):
+        return f"{URL_PRODUCT_PAGE}{url[len(URL_PRODUCT_BUNDLES):]}"
+    return None
+
+
+def classify_purchase_cta(text: str | None) -> str:
+    """Classify a product CTA without treating an unknown or paid label as free."""
+    normalized = " ".join((text or "").upper().split())
+    if not normalized:
+        return "unknown"
+
+    if any(
+        marker in normalized
+        for marker in STRICT_OWNED_BUTTON_MARKERS
+        if marker != "OWN THIS GAME"
+    ):
+        return "owned"
+    if normalized == "ADD TO CART":
+        return "add_to_cart"
+    if normalized in {"IN CART", "VIEW IN CART"}:
+        return "in_cart"
+    if "REQUIRES BASE GAME" in normalized:
+        return "requires_base_game"
+    if any(
+        marker in normalized
+        for marker in ("COMING SOON", "PRE-REGISTER", "PRE-REGISTRATION")
+    ):
+        return "coming_soon"
+    if "UNAVAILABLE" in normalized or "NOT AVAILABLE" in normalized:
+        return "unavailable"
+    if re.search(
+        r"\b(?:BUY|PURCHASE|SUBSCRIBE)\b|\bPRE-?ORDER\b|[$€£¥₩₹₽₺₴₫₱฿]|\d",
+        normalized,
+    ):
+        return "paid"
+    if re.fullmatch(r"GET(?: (?:IT|NOW))?(?: FREE)?|ADD TO LIBRARY|FREE", normalized):
+        return "free"
+    return "unknown"
 
 
 class EpicFreeGameRateLimitError(RuntimeError):
@@ -350,17 +422,29 @@ def parse_promotions(data: Any, now: datetime | None = None) -> List[PromotionGa
     return promotions
 
 
-def _fetch_promotions_json(
-    transport: httpx.BaseTransport | None = None,
+async def _fetch_promotions_json(
+    transport: httpx.AsyncBaseTransport | None = None,
 ) -> Any | None:
-    with httpx.Client(
-        timeout=PROMOTIONS_TIMEOUT,
-        transport=transport,
-        follow_redirects=True,
-    ) as client:
+    """Fetch promotions asynchronously, reusing the process-wide pooled client."""
+    owns_client = transport is not None
+    if transport is None:
+        client = await get_async_client()
+    else:
+        client = httpx.AsyncClient(
+            timeout=PROMOTIONS_TIMEOUT,
+            transport=transport,
+            follow_redirects=True,
+        )
+
+    try:
         for attempt in range(1, PROMOTIONS_ATTEMPTS + 1):
             try:
-                response = client.get(URL_PROMOTIONS, params=PROMOTIONS_PARAMS)
+                response = await client.get(
+                    URL_PROMOTIONS,
+                    params=PROMOTIONS_PARAMS,
+                    timeout=PROMOTIONS_TIMEOUT,
+                    follow_redirects=True,
+                )
                 response.raise_for_status()
                 return response.json()
             except (httpx.HTTPError, ValueError) as err:
@@ -371,18 +455,22 @@ def _fetch_promotions_json(
                     err,
                 )
             if attempt < PROMOTIONS_ATTEMPTS:
-                time.sleep(PROMOTIONS_RETRY_DELAY * attempt)
+                await asyncio.sleep(PROMOTIONS_RETRY_DELAY * attempt)
+    finally:
+        if owns_client:
+            await client.aclose()
+
     return None
 
 
-def get_promotions(
+async def get_promotions(
     *,
-    transport: httpx.BaseTransport | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
     now: datetime | None = None,
 ) -> List[PromotionGame]:
-    """Return currently free games without changing synchronous callers."""
+    """Return currently free games without blocking the collection event loop."""
     try:
-        data = _fetch_promotions_json(transport)
+        data = await _fetch_promotions_json(transport)
         if data is None:
             logger.error("Failed to get promotions from the Epic API")
             return []
@@ -515,16 +603,7 @@ class EpicAgent:
 
     async def _load_order_history_payload(self) -> dict | None:
         try:
-            await self.page.goto(URL_ORDER_HISTORY, wait_until="domcontentloaded", timeout=15000)
-            text_content = ""
-            with suppress(Exception):
-                text_content = await self.page.text_content("//pre", timeout=5000) or ""
-            if not text_content:
-                text_content = await self.page.locator("body").inner_text(timeout=5000)
-            data = json.loads(text_content or "{}")
-            if not isinstance(data.get("orders"), list):
-                raise RuntimeError("Epic order history payload did not contain an orders list")
-            return data
+            return await EpicAuthorization(self.page)._fetch_order_history_payload()
         except Exception as err:
             logger.warning("Failed to load Epic order history session probe: {!r}", err)
             return None
@@ -569,6 +648,59 @@ class EpicAgent:
         self._namespaces = [order.namespace for order in self._orders]
         return set(self._namespaces)
 
+    async def _scrape_free_now(self) -> List[PromotionGame]:
+        """Fall back to current Free Now cards when Epic's promotions API yields nothing."""
+        try:
+            await self._goto_claim_page()
+            cards = self.page.locator(SEL_FREE_NOW_CARD)
+            with suppress(PlaywrightTimeoutError):
+                await cards.last.wait_for(timeout=20000)
+
+            found: List[PromotionGame] = []
+            for card in await cards.all():
+                href = await card.get_attribute("href")
+                if not href:
+                    continue
+
+                url = urljoin(URL_CLAIM, href)
+                parsed = urlsplit(url)
+                if (
+                    parsed.scheme != "https"
+                    or parsed.hostname != "store.epicgames.com"
+                    or not parsed.path.startswith(("/en-US/p/", "/en-US/bundles/"))
+                ):
+                    continue
+
+                card_text = ""
+                with suppress(Exception):
+                    card_text = await card.inner_text(timeout=2000)
+                title = next(
+                    (
+                        line.strip()
+                        for line in (card_text or "").splitlines()
+                        if line.strip()
+                        and line.strip().casefold() != "free now"
+                        and not line.strip().casefold().startswith("free ")
+                    ),
+                    url.rstrip("/").rsplit("/", 1)[-1],
+                )
+                found.append(
+                    PromotionGame(
+                        title=title,
+                        id="",
+                        namespace="",
+                        description="",
+                        offerType="",
+                        url=url,
+                    )
+                )
+
+            logger.info("Free-games page fallback found {} current item(s)", len(found))
+            return found
+        except Exception as err:
+            logger.warning("Failed to scrape the Free Now fallback: {!r}", err)
+            return []
+
     async def _check_orders(self):
         # 订单历史接口是唯一可信的会话探针：商店页 egs-navigation@isloggedin 由 refresh token
         # 在每次页面加载时自动续期，账号层 auth（8h/24h）过期后它依然是 "true"。原本这里不检查
@@ -587,7 +719,11 @@ class EpicAgent:
             )
 
         self._namespaces = self._namespaces or [order.namespace for order in self._orders]
-        all_promotions = get_promotions()
+        all_promotions = await get_promotions()
+        if not all_promotions:
+            logger.warning("Promotions API returned no usable items; trying the Free Now page")
+            all_promotions = await self._scrape_free_now()
+
         claimed_promotions = [
             p for p in all_promotions if _is_promotion_owned_in_orders(p, self._orders)
         ]
@@ -667,6 +803,74 @@ class EpicGames:
     def __init__(self, page: Page):
         self.page = page
         self._promotions: List[PromotionGame] = []
+        self._session_recovery_attempted = False
+        self._session_recovered = False
+        self._session_recovery_failed = False
+
+    @staticmethod
+    def _is_epic_login_redirect(page: Page) -> bool:
+        current_url = getattr(page, "url", "")
+        if not current_url:
+            return False
+        current = urlsplit(current_url)
+        return current.hostname in {
+            "www.epicgames.com",
+            "accounts.epicgames.com",
+            "store.epicgames.com",
+        } and current.path.startswith("/id/login")
+
+    async def _ensure_collection_session(self, page: Page, *, reason: str) -> bool:
+        """Verify order-history access and perform at most one full re-authentication."""
+        authorization = EpicAuthorization(page)
+        try:
+            await authorization._fetch_order_history_payload()
+            return True
+        except EpicManualActionRequiredError:
+            raise
+        except Exception as err:
+            if not self._is_epic_login_redirect(page):
+                self._session_recovery_failed = True
+                logger.error(
+                    "Could not verify the Epic account session {} | error_type={}",
+                    reason,
+                    type(err).__name__,
+                )
+                return False
+
+            if self._session_recovery_attempted:
+                self._session_recovery_failed = True
+                logger.error(
+                    "Epic session expired again {}; the single recovery attempt is already used",
+                    reason,
+                )
+                return False
+
+            self._session_recovery_attempted = True
+            logger.warning(
+                "Epic account session expired {}; attempting one bounded re-authentication",
+                reason,
+            )
+            try:
+                authenticated = await authorization.invoke()
+            except EpicManualActionRequiredError:
+                raise
+            except Exception as login_error:
+                self._session_recovery_failed = True
+                logger.error(
+                    "Epic session re-authentication failed {} | error_type={}",
+                    reason,
+                    type(login_error).__name__,
+                )
+                return False
+
+            if not authenticated:
+                self._session_recovery_failed = True
+                logger.error("Epic session re-authentication did not succeed {}", reason)
+                return False
+
+            self._session_recovered = True
+            logger.success("Epic account session restored {}; continuing collection", reason)
+            return True
 
     @staticmethod
     async def _locator_visible_text(locator, timeout: int | None = None) -> str:
@@ -678,6 +882,101 @@ class EpicGames:
     @staticmethod
     async def _page_text(page: Page, timeout: int | None = None) -> str:
         return await EpicGames._locator_visible_text(page.locator("body"), timeout=timeout)
+
+    @staticmethod
+    async def _is_cloudflare_turnstile_active(page: Page) -> bool:
+        """Detect an active Cloudflare challenge without mistaking a completed token for one."""
+        with suppress(Exception):
+            has_token = await page.locator(TURNSTILE_RESPONSE_SELECTOR).evaluate_all(
+                "elements => elements.some(element => Boolean(element.value))"
+            )
+            if has_token:
+                return False
+
+        for selector in CLOUDFLARE_CHALLENGE_SELECTORS:
+            with suppress(Exception):
+                if await page.locator(selector).first.is_visible():
+                    return True
+
+        with suppress(Exception):
+            frames = page.locator(TURNSTILE_FRAME_SELECTOR)
+            for index in range(min(await frames.count(), 3)):
+                if await frames.nth(index).is_visible():
+                    return True
+
+        body_text = ""
+        with suppress(Exception):
+            body_text = await EpicGames._page_text(page, timeout=1500)
+        return any(
+            marker in body_text
+            for marker in (
+                "VERIFY YOU ARE HUMAN",
+                "VERIFY THAT YOU ARE HUMAN",
+                "CHECKING YOUR BROWSER",
+                "PERFORMING SECURITY VERIFICATION",
+            )
+        )
+
+    @staticmethod
+    async def _click_cloudflare_turnstile_checkbox(page: Page) -> bool:
+        """Click a visible Turnstile checkbox once; do not attempt to solve visual challenges."""
+        for frame in getattr(page, "frames", []):
+            if "challenges.cloudflare.com" not in (frame.url or "").lower():
+                continue
+            with suppress(Exception):
+                checkboxes = frame.locator("input[type='checkbox'], [role='checkbox']")
+                for index in range(min(await checkboxes.count(), 3)):
+                    checkbox = checkboxes.nth(index)
+                    if await checkbox.is_visible():
+                        await checkbox.click(timeout=3000)
+                        return True
+        return False
+
+    @staticmethod
+    async def _handle_cloudflare_turnstile(
+        page: Page, url: str, timeout_seconds: int = 20
+    ) -> bool:
+        if not await EpicGames._is_cloudflare_turnstile_active(page):
+            return True
+
+        logger.warning(
+            "Cloudflare Turnstile appeared on a product page; waiting for verification | url='{}'",
+            url,
+        )
+        deadline = time.monotonic() + timeout_seconds
+        passive_deadline = min(deadline, time.monotonic() + 5)
+        checkbox_attempted = False
+
+        # Give managed challenges a chance to clear without interacting first.
+        while time.monotonic() < passive_deadline:
+            if not await EpicGames._is_cloudflare_turnstile_active(page):
+                logger.success("Cloudflare product-page verification cleared | url='{}'", url)
+                return True
+            with suppress(Exception):
+                await page.wait_for_timeout(500)
+
+        while time.monotonic() < deadline:
+            if not await EpicGames._is_cloudflare_turnstile_active(page):
+                logger.success("Cloudflare product-page verification cleared | url='{}'", url)
+                return True
+
+            if not checkbox_attempted:
+                checkbox_attempted = True
+                with suppress(Exception):
+                    if await EpicGames._click_cloudflare_turnstile_checkbox(page):
+                        logger.info("Clicked the visible Cloudflare Turnstile checkbox once")
+
+            with suppress(Exception):
+                await page.wait_for_timeout(1000)
+
+        cleared = not await EpicGames._is_cloudflare_turnstile_active(page)
+        if not cleared:
+            logger.warning(
+                "Cloudflare Turnstile did not clear within the bounded wait; skipping this "
+                "product page rather than proceeding without verification | url='{}'",
+                url,
+            )
+        return cleared
 
     @staticmethod
     async def _frame_texts(page: Page, timeout: int | None = None) -> list[str]:
@@ -1135,40 +1434,92 @@ class EpicGames:
 
     @staticmethod
     async def _goto_product_page(page: Page, url: str, title: str, attempts: int = 3) -> bool:
-        for attempt in range(1, attempts + 1):
-            try:
-                await page.goto(url, wait_until="domcontentloaded", timeout=45000)
-                with suppress(Exception):
-                    await page.wait_for_load_state("networkidle", timeout=8000)
-                return True
-            except TimeoutError as err:
-                logger.warning(
-                    "Product page navigation timed out ({}/{}) - title='{}' url='{}' err={}",
-                    attempt,
-                    attempts,
-                    title,
-                    url,
-                    err,
-                )
-                with suppress(Exception):
-                    await page.evaluate("window.stop()")
+        candidates = [url]
+        alternate = alternate_product_url(url)
+        if alternate and alternate != url:
+            candidates.append(alternate)
 
-                if url.rstrip("/") in page.url.rstrip("/"):
-                    purchase_btn = await EpicGames._find_purchase_cta(page)
-                    body_text = ""
-                    with suppress(Exception):
-                        body_text = await page.locator("body").text_content(timeout=2000) or ""
-                    if await EpicGames._is_locator_visible(purchase_btn) or body_text:
+        turnstile_retry_used = False
+        for candidate in candidates:
+            for attempt in range(1, attempts + 1):
+                try:
+                    response = await page.goto(
+                        candidate, wait_until="domcontentloaded", timeout=45000
+                    )
+                    if response is not None and response.status == 404:
                         logger.warning(
-                            "Continuing with partially loaded product page - title='{}' url='{}'",
+                            "Product route returned HTTP 404; trying fallback when available - "
+                            "title='{}' url='{}'",
                             title,
-                            url,
+                            candidate,
                         )
-                        return True
+                        break
 
-                if attempt < attempts:
-                    await page.wait_for_timeout(2000 * attempt)
-                    continue
+                    with suppress(Exception):
+                        await page.wait_for_load_state("networkidle", timeout=8000)
+
+                    not_found = False
+                    with suppress(Exception):
+                        not_found = await page.locator(SEL_PAGE_NOT_FOUND).first.is_visible()
+                    if not not_found:
+                        with suppress(Exception):
+                            page_title = await page.title()
+                            not_found = "PAGE NOT FOUND" in page_title.upper()
+                    if not_found:
+                        logger.warning(
+                            "Epic rendered a Page Not Found response; trying fallback route - "
+                            "title='{}' url='{}'",
+                            title,
+                            candidate,
+                        )
+                        break
+
+                    if not await EpicGames._handle_cloudflare_turnstile(page, candidate):
+                        if attempt < attempts and not turnstile_retry_used:
+                            turnstile_retry_used = True
+                            logger.warning(
+                                "Retrying product navigation once after an unresolved Cloudflare "
+                                "challenge | title='{}' url='{}'",
+                                title,
+                                candidate,
+                            )
+                            continue
+                        await EpicGames._capture_purchase_debug(
+                            page, "cloudflare_turnstile_blocked", candidate
+                        )
+                        return False
+
+                    return True
+                except TimeoutError as err:
+                    logger.warning(
+                        "Product page navigation timed out ({}/{}) - title='{}' url='{}' err={}",
+                        attempt,
+                        attempts,
+                        title,
+                        candidate,
+                        err,
+                    )
+                    with suppress(Exception):
+                        await page.evaluate("window.stop()")
+
+                    if candidate.rstrip("/") in page.url.rstrip("/"):
+                        purchase_btn = await EpicGames._find_purchase_cta(page)
+                        body_text = ""
+                        with suppress(Exception):
+                            body_text = (
+                                await page.locator("body").text_content(timeout=2000) or ""
+                            )
+                        if await EpicGames._is_locator_visible(purchase_btn) or body_text:
+                            logger.warning(
+                                "Continuing with partially loaded product page - title='{}' url='{}'",
+                                title,
+                                candidate,
+                            )
+                            return True
+
+                    if attempt < attempts:
+                        with suppress(Exception):
+                            await page.wait_for_timeout(2000 * attempt)
 
         await EpicGames._capture_purchase_debug(page, "navigation_failed", url)
         return False
@@ -1611,6 +1962,34 @@ class EpicGames:
         logger.debug(f"Checkout container never became ready before timeout. {url=}")
         return None
 
+    @staticmethod
+    async def _checkout_error_reason(page: Page) -> str | None:
+        """Return a visible Epic checkout block/error, never hidden template text."""
+        frames = list(getattr(page, "frames", [])) or [page]
+        for frame in frames:
+            with suppress(Exception):
+                pin = frame.locator(SEL_PARENTAL_PIN).first
+                if await pin.is_visible():
+                    return "Epic requires a parental-control PIN to complete this purchase"
+
+            with suppress(Exception):
+                payment_error = frame.locator(SEL_PAYMENT_ERROR).first
+                if await payment_error.is_visible():
+                    message = " ".join((await payment_error.inner_text(timeout=1000)).split())
+                    message = message.replace("TRY AGAIN", "").strip()
+                    if message:
+                        return message
+
+            with suppress(Exception):
+                body_text = await frame.locator("body").inner_text(timeout=500)
+                if REGION_BLOCK_PATTERN.search(body_text):
+                    return "This product is unavailable in your region"
+                match = CHECKOUT_ERROR_PATTERN.search(body_text)
+                if match:
+                    return "Epic checkout error: " + " ".join(match.group(0).split())
+
+        return None
+
     async def _wait_for_purchase_state(self, page: Page, url: str, timeout_ms: int = 20000):
         deadline = time.monotonic() + max(timeout_ms, 0) / 1000
 
@@ -1625,6 +2004,12 @@ class EpicGames:
 
             if await self._is_claimed_state(page, url):
                 return "claimed", None
+
+            checkout_error = await self._checkout_error_reason(page)
+            if checkout_error:
+                logger.error("Checkout stopped: {} | {}", checkout_error, url)
+                await self._capture_purchase_debug(page, "checkout_error", url)
+                return "error", checkout_error
 
             if await self._is_checkout_security_check_visible(page):
                 return "security", None
@@ -1732,132 +2117,112 @@ class EpicGames:
                 await challenge_task
 
     async def _resolve_checkout_security_check(
-        self,
-        page: Page,
-        agent: AgentV,
-        url: str,
-        max_wait_ms: int = 600000,
-        *,
-        order_submitted: bool = False,
+        self, page: Page, agent: AgentV, url: str, max_wait_ms: int = 600000,
+        *, order_submitted: bool = False, max_consecutive_failures: int = 3,
     ) -> bool:
         await self._raise_if_free_game_rate_limited(page, url)
         if not await self._is_checkout_security_check_visible(page):
-            return True
+            if await self._is_claimed_state(page, url, order_submitted=order_submitted):
+                return True
+            logger.warning(
+                "Checkout security check disappeared before a successful solve was confirmed - {}", url
+            )
+            return False
 
         logger.warning(f"Checkout security check detected - starting solve loop. {url=}")
-
         started_at = time.monotonic()
         attempt = 0
+        last_solve_clean = False
+        consecutive_failures = 0
+        failure_limit = max(1, max_consecutive_failures)
 
         while (time.monotonic() - started_at) * 1000 < max_wait_ms:
             attempt += 1
             await self._raise_if_free_game_rate_limited(page, url)
-
             if await self._is_claimed_state(page, url, order_submitted=order_submitted):
                 logger.success(f"Checkout security check resolved into claimed state - {url=}")
                 return True
 
             if not await self._is_checkout_security_check_visible(page):
                 outcome = await self._observe_checkout_outcome(
-                    page, url, timeout_ms=min(10000, max_wait_ms), order_submitted=order_submitted
+                    page, url,
+                    timeout_ms=min(10000, max(0, int(max_wait_ms - (time.monotonic() - started_at) * 1000))),
+                    order_submitted=order_submitted,
                 )
-                if outcome in {"claimed", "checkout"}:
-                    logger.success(
-                        "Checkout security check cleared before solve attempt {} into {} - {}",
-                        attempt,
-                        outcome,
-                        url,
-                    )
+                if outcome == "claimed":
                     return True
-                logger.warning(
-                    "Checkout security check disappeared without a recoverable checkout state - {}",
-                    url,
-                )
+                if outcome == "checkout" and last_solve_clean:
+                    logger.success("Checkout security check cleared after a successful solve - {}", url)
+                    return True
+                logger.warning("Checkout security check disappeared without a successful solve or confirmed claim - {}",url)
                 return False
 
             elapsed_seconds = int(time.monotonic() - started_at)
-            logger.info(
-                f"Solving checkout security check (attempt {attempt}, elapsed {elapsed_seconds}s)"
-            )
-
+            logger.info(f"Solving checkout security check (attempt {attempt}, elapsed {elapsed_seconds}s)")
             if attempt <= 3 or attempt % 2 == 0:
-                await self._capture_purchase_debug(
-                    page, f"checkout_security_check_attempt_{attempt}", url
-                )
-
+                await self._capture_purchase_debug(page, f"checkout_security_check_attempt_{attempt}", url)
             await page.wait_for_timeout(2500)
 
             try:
                 remaining_seconds = max(1.0, max_wait_ms / 1000 - (time.monotonic() - started_at))
                 challenge_signal = await self._wait_for_challenge_or_claim(
-                    page,
-                    agent,
-                    url,
-                    context=f"checkout:{attempt}",
-                    timeout_seconds=min(
-                        settings.EXECUTION_TIMEOUT + settings.RESPONSE_TIMEOUT + 5,
-                        remaining_seconds,
-                    ),
+                    page, agent, url, context=f"checkout:{attempt}",
+                    timeout_seconds=min(settings.EXECUTION_TIMEOUT + settings.RESPONSE_TIMEOUT + 5, remaining_seconds),
                     order_submitted=order_submitted,
                 )
                 if challenge_signal is None:
                     return True
-                if challenge_signal is not ChallengeSignal.SUCCESS:
+                if challenge_signal is ChallengeSignal.SUCCESS:
+                    last_solve_clean = True
+                    consecutive_failures = 0
+                else:
+                    last_solve_clean = False
+                    consecutive_failures += 1
                     logger.warning(
                         "Checkout hCaptcha did not succeed | attempt={} | signal={} | url={}",
-                        attempt,
-                        challenge_signal.value,
-                        url,
+                        attempt, challenge_signal.value, url
                     )
             except Exception as err:
-                logger.warning(
-                    f"Checkout security check solve attempt failed (attempt {attempt}): {err}"
-                )
+                last_solve_clean = False
+                consecutive_failures += 1
+                logger.warning(f"Checkout security check solve attempt failed (attempt {attempt}): {err}")
                 if attempt <= 3 or attempt % 2 == 0:
-                    await self._capture_purchase_debug(
-                        page, f"checkout_security_check_failed_{attempt}", url
-                    )
+                    with suppress(Exception):
+                        await self._capture_purchase_debug(page, f"checkout_security_check_failed_{attempt}", url)
 
             await page.wait_for_timeout(1500)
-
             if await self._is_claimed_state(page, url, order_submitted=order_submitted):
-                logger.success(
-                    f"Checkout security check solved successfully into claimed state - {url=}"
-                )
                 return True
 
             if not await self._is_checkout_security_check_visible(page):
                 outcome = await self._observe_checkout_outcome(
-                    page,
-                    url,
-                    timeout_ms=min(
-                        10000, max(0, int(max_wait_ms - (time.monotonic() - started_at) * 1000))
-                    ),
+                    page, url,
+                    timeout_ms=min(10000, max(0, int(max_wait_ms - (time.monotonic() - started_at) * 1000))),
                     order_submitted=order_submitted,
                 )
-                if outcome in {"claimed", "checkout"}:
-                    logger.success("Checkout security check solved into {} - {}", outcome, url)
+                if outcome == "claimed":
                     return True
-                logger.warning(
-                    "Checkout security check cleared into an indeterminate state - {}", url
-                )
+                if outcome == "checkout" and last_solve_clean:
+                    logger.success("Checkout security check cleared after a successful solve - {}", url)
+                    return True
+                logger.warning("Checkout security check disappeared without a successful solve; claim remains unconfirmed - {}",url)
                 return False
 
-            outcome = await self._observe_checkout_outcome(
-                page, url, timeout_ms=10000, order_submitted=order_submitted
-            )
-            logger.debug(
-                f"Checkout security check follow-up outcome after attempt {attempt}: {outcome} | {url=}"
-            )
+            outcome = await self._observe_checkout_outcome(page, url, timeout_ms=10000, order_submitted=order_submitted)
+            logger.debug(f"Checkout security check follow-up outcome after attempt {attempt}: {outcome} | {url=}")
             if outcome == "claimed":
-                logger.success(f"Checkout security check resolved into claimed state - {url=}")
                 return True
-            if outcome == "checkout":
-                logger.success(f"Checkout security check cleared back to checkout - {url=}")
+            if outcome == "checkout" and last_solve_clean:
                 return True
+            if consecutive_failures >= failure_limit:
+                logger.warning("Checkout security check gave up after {} consecutive solver failures - {}",consecutive_failures,url)
+                with suppress(Exception):
+                    await self._capture_purchase_debug(page, "checkout_security_check_unresolved", url)
+                return False
 
         logger.warning(f"Checkout security check remained visible after timeout - {url=}")
-        await self._capture_purchase_debug(page, "checkout_security_check_unresolved", url)
+        with suppress(Exception):
+            await self._capture_purchase_debug(page, "checkout_security_check_unresolved", url)
         return False
 
     async def _probe_checkout_challenge(self, page: Page, agent: AgentV, url: str) -> bool:
@@ -2182,6 +2547,12 @@ class EpicGames:
             if await self._is_claimed_state(page, url, order_submitted=order_submitted):
                 return "claimed"
 
+            checkout_error = await self._checkout_error_reason(page)
+            if checkout_error:
+                logger.error("Checkout stopped: {} | {}", checkout_error, url)
+                await self._capture_purchase_debug(page, "checkout_error", url)
+                return "error"
+
             remaining_ms = int((deadline - time.monotonic()) * 1000)
             if remaining_ms <= 0:
                 break
@@ -2202,6 +2573,28 @@ class EpicGames:
 
         return "checkout" if checkout_visible else "pending"
 
+    async def _recover_after_checkout_error(
+        self, page: Page, promotion: PromotionGame, url: str, *,
+        allow_finalize: bool = True, order_submitted: bool = False,
+    ) -> bool:
+        """Best-effort recovery without letting a dead browser abort the game loop."""
+        with suppress(Exception):
+            await self._capture_purchase_debug(page, "instant_checkout_warning", url)
+        try:
+            with suppress(Exception):
+                logger.debug(f"Instant checkout fallback | current_url={page.url}")
+            await self._handle_device_not_supported_modal(page, url, timeout_ms=5000)
+            if await self._is_claimed_state(page, url, order_submitted=order_submitted):
+                logger.success(f"🎉 Instant checkout recovered into claimed state - {url=}")
+                return True
+            if not allow_finalize:
+                return False
+            return await self._finalize_unconfirmed_checkout(page, promotion)
+        except (EpicFreeGameRateLimitError, EpicUnsafeCheckoutError):
+            raise
+        except Exception as recovery_err:
+            logger.warning("Instant checkout recovery abandoned after a browser error: {} - {}",recovery_err,url)
+            return False
     async def _handle_instant_checkout(
         self,
         page: Page,
@@ -2212,7 +2605,7 @@ class EpicGames:
     ) -> bool:
         url = promotion.url
         logger.info("🚀 Triggering Instant Checkout Flow...")
-        agent = AgentV(page=page, agent_config=settings)
+        agent = create_challenge_agent(page=page, agent_config=settings)
         order_submitted = False
         deadline = time.monotonic() + max(timeout_ms, 0) / 1000
 
@@ -2231,6 +2624,8 @@ class EpicGames:
             if state == "claimed":
                 logger.success(f"🎉 Instant checkout resolved to claimed state - {url=}")
                 return True
+            if state == "error":
+                return False
 
             if state == "security":
                 if not await self._resolve_checkout_security_check(
@@ -2264,6 +2659,8 @@ class EpicGames:
                             f"🎉 Instant checkout confirmed claim state after state refresh - {url=}"
                         )
                         return True
+                    if state == "error":
+                        return False
                     if state == "security":
                         if not await self._resolve_checkout_security_check(
                             page,
@@ -2310,6 +2707,8 @@ class EpicGames:
                         timeout_ms=remaining_ms(20000),
                         order_submitted=order_submitted,
                     )
+                    if outcome == "error":
+                        return False
                     logger.debug(
                         f"Checkout outcome after solving security check: {outcome} | {url=}"
                     )
@@ -2332,6 +2731,8 @@ class EpicGames:
                     timeout_ms=remaining_ms(20000),
                     order_submitted=order_submitted,
                 )
+                if outcome == "error":
+                    return False
                 logger.debug(f"Checkout outcome after Place Order: {outcome} | {url=}")
                 if outcome == "claimed":
                     logger.success(
@@ -2361,6 +2762,8 @@ class EpicGames:
                             timeout_ms=remaining_ms(30000),
                             order_submitted=order_submitted,
                         )
+                        if outcome == "error":
+                            return False
                         logger.debug(f"Checkout outcome after extended probe: {outcome} | {url=}")
                         if outcome == "claimed":
                             logger.success(
@@ -2387,28 +2790,28 @@ class EpicGames:
             raise
         except Exception as err:
             logger.warning(f"Instant checkout warning: {err}")
-            await self._capture_purchase_debug(page, "instant_checkout_warning", url)
-            with suppress(Exception):
-                logger.debug(f"Instant checkout fallback | current_url={page.url}")
-            await self._handle_device_not_supported_modal(page, url, timeout_ms=5000)
-            if await self._is_claimed_state(page, url, order_submitted=order_submitted):
-                logger.success(f"🎉 Instant checkout recovered into claimed state - {url=}")
-                return True
-
-            if not allow_finalize:
-                return False
-            return await self._finalize_unconfirmed_checkout(page, promotion)
+            return await self._recover_after_checkout_error(
+                page, promotion, url, allow_finalize=allow_finalize,
+                order_submitted=order_submitted,
+            )
         finally:
             detach_agent_listener(page, agent)
 
-async def add_promotion_to_cart(
+    async def add_promotion_to_cart(
         self, page: Page, promotions: List[PromotionGame]
     ) -> tuple[bool, int, List[str]]:
         has_pending_cart_items = False
         instant_claimed = 0
         failed_urls: List[str] = []
 
-        for promotion in promotions:
+        for index, promotion in enumerate(promotions):
+            if index > 0 or self._session_recovery_attempted:
+                if not await self._ensure_collection_session(
+                    page, reason=f"before claiming {promotion.title!r}"
+                ):
+                    failed_urls.extend(item.url for item in promotions[index:])
+                    break
+
             url = promotion.url
             game_title = promotion.title
             if not await self._goto_product_page(page, url, game_title):
@@ -2466,15 +2869,29 @@ async def add_promotion_to_cart(
             btn_text, _container_text, disabled, aria_disabled = (
                 await self._log_purchase_button_context(page, purchase_btn, url)
             )
-            btn_text_upper = btn_text.upper()
 
             logger.debug(f"👉 Found Button: '{btn_text}'")
 
             # 4. 严格拥有判断：仅当按钮本身明确显示已拥有文案时才直接跳过；
             #    普通 disabled（如 Loading / Unavailable / Coming Soon）不能直接当成已入库。
-            if any(marker in btn_text_upper for marker in STRICT_OWNED_BUTTON_MARKERS):
+            cta_state = classify_purchase_cta(btn_text)
+            if cta_state == "owned":
                 logger.success(
-                    f"Game already claimed / already in library - title='{game_title}' text='{btn_text}' url='{url}'"
+                    "Game already claimed / already in library - title='{}' text='{}' url='{}'",
+                    game_title,
+                    btn_text,
+                    url,
+                )
+                continue
+
+            if cta_state in {"paid", "coming_soon", "unavailable", "requires_base_game"}:
+                logger.info(
+                    "Skipping promotion because its purchase CTA is not claimable - "
+                    "state={} title='{}' text='{}' url='{}'",
+                    cta_state,
+                    game_title,
+                    btn_text,
+                    url,
                 )
                 continue
 
@@ -2499,20 +2916,32 @@ async def add_promotion_to_cart(
                 failed_urls.append(url)
                 continue
 
-            # 5. 白名单检查 (Add to Cart 特殊处理)
-            # 如果包含 'CART'，说明是加入购物车流程
-            if "CART" in btn_text_upper:
-                logger.debug(f"🛒 Logic: Add To Cart - {url=}")
+            if cta_state == "in_cart":
+                logger.info("Promotion is already in the cart - title='{}' url='{}'", game_title, url)
+                has_pending_cart_items = True
+                continue
+
+            if cta_state == "add_to_cart":
+                logger.debug("Adding free promotion to cart - {}", url)
                 if not await self._click_purchase_button(page, purchase_btn, url):
                     failed_urls.append(url)
                     continue
                 has_pending_cart_items = True
                 continue
 
-            # 6. 默认处理 (盲点逻辑)
-            # 只要不是黑名单，也不是购物车，统统当做 "Get/Purchase" 直接点击！
-            # 不管它写的是 'Get', 'Free', 'Purchase', 'Buy Now'，只要 API 说是免费的，我们就点！
-            logger.debug(f"⚡️ Logic: Aggressive Click (Text: {btn_text}) - {url=}")
+            if cta_state != "free":
+                logger.warning(
+                    "Purchase CTA is not on the safe free-item allowlist; not clicking - "
+                    "title='{}' text='{}' url='{}'",
+                    game_title,
+                    btn_text,
+                    url,
+                )
+                await self._capture_purchase_debug(page, "unknown_purchase_cta", url)
+                failed_urls.append(url)
+                continue
+
+            logger.debug("Confirmed free-item CTA; continuing with instant checkout - {}", url)
             if await EpicGames._is_device_not_supported_visible(page):
                 logger.warning(
                     f"Pre-click: device not supported modal detected, dismissing first. {url=}"
@@ -2531,6 +2960,16 @@ async def add_promotion_to_cart(
             else:
                 failed_urls.append(url)
             # ------------------------------------------------------------
+
+        if (
+            failed_urls
+            and not self._session_recovery_attempted
+            and not self._session_recovery_failed
+            and self._is_epic_login_redirect(page)
+        ):
+            await self._ensure_collection_session(
+                page, reason="after an unconfirmed product claim"
+            )
 
         return has_pending_cart_items, instant_claimed, failed_urls
 
@@ -2580,7 +3019,7 @@ async def add_promotion_to_cart(
                 logger.debug("Verifying Epic cart contains only free items before checkout")
                 await self._ensure_cart_contains_only_free_items(self.page)
 
-                agent = AgentV(page=self.page, agent_config=settings)
+                agent = create_challenge_agent(page=self.page, agent_config=settings)
                 await self.page.click("//button//span[text()='Check Out']")
                 await self._agree_license(self.page)
 
@@ -2600,6 +3039,22 @@ async def add_promotion_to_cart(
             except (EpicUnsafeCheckoutError, EpicFreeGameRateLimitError):
                 raise
             except Exception as err:
+                if self._is_epic_login_redirect(self.page):
+                    if not await self._ensure_collection_session(
+                        self.page, reason="during cart checkout"
+                    ):
+                        raise RuntimeError(
+                            "Epic account session expired during cart checkout and could not "
+                            "be restored."
+                        ) from err
+                    logger.warning(
+                        "Epic session was restored during cart checkout; retrying the cart "
+                        "flow ({}/{})",
+                        attempt,
+                        max_attempts,
+                    )
+                    continue
+
                 last_error = err
                 logger.warning(
                     "Failed to complete cart purchase captcha | attempt={}/{} | err={!r}",
@@ -2625,6 +3080,24 @@ async def add_promotion_to_cart(
         )
         cart_claimed = False
 
+        if self._session_recovery_failed:
+            raise RuntimeError(
+                "Epic account session could not be verified or restored during collection; "
+                "remaining promotions were not submitted."
+            )
+
+        if has_cart_items and not await self._ensure_collection_session(
+            self.page, reason="before cart checkout"
+        ):
+            raise RuntimeError(
+                "Epic account session could not be verified or restored before cart checkout."
+            )
+
+        if self._session_recovery_failed:
+            raise RuntimeError(
+                "Epic account session could not be restored; cart checkout was stopped safely."
+            )
+
         if has_cart_items:
             await self._purchase_free_game()
             try:
@@ -2633,6 +3106,50 @@ async def add_promotion_to_cart(
                 cart_claimed = True
             except TimeoutError:
                 logger.warning("Failed to collect cart games")
+
+        if self._session_recovery_failed:
+            raise RuntimeError(
+                "Epic account session expired during collection and the bounded recovery "
+                "attempt did not restore it."
+            )
+
+        if self._session_recovered and failed_urls:
+            failed_url_set = set(failed_urls)
+            retry_promotions = [
+                promotion for promotion in promotions if promotion.url in failed_url_set
+            ]
+            if retry_promotions:
+                logger.warning(
+                    "Retrying {} unconfirmed promotion(s) once after Epic session recovery",
+                    len(retry_promotions),
+                )
+                retry_has_cart_items, retry_instant_claimed, retry_failed_urls = (
+                    await self.add_promotion_to_cart(self.page, retry_promotions)
+                )
+                instant_claimed += retry_instant_claimed
+                failed_urls = list(dict.fromkeys(retry_failed_urls))
+
+                if self._session_recovery_failed:
+                    raise RuntimeError(
+                        "Epic session expired again while retrying unconfirmed promotions; "
+                        "no second re-authentication will be attempted."
+                    )
+
+                if retry_has_cart_items:
+                    if not await self._ensure_collection_session(
+                        self.page, reason="before the recovered promotions' cart checkout"
+                    ):
+                        raise RuntimeError(
+                            "Epic account session could not be verified before retry cart "
+                            "checkout."
+                        )
+                    await self._purchase_free_game()
+                    try:
+                        await self.page.wait_for_url(URL_CART_SUCCESS)
+                        logger.success("Successfully collected retried cart promotions")
+                        cart_claimed = True
+                    except TimeoutError:
+                        logger.warning("Failed to confirm retried cart checkout")
 
         recovered_urls: list[str] = []
         if failed_urls:

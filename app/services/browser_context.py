@@ -12,12 +12,24 @@ from playwright.async_api import BrowserContext, Route, ViewportSize, async_play
 from requests import HTTPError, RequestException
 
 from extensions.playwright_runtime import install_playwright_frame_guard
+from services.browser_fingerprint import profile_fingerprint
 from settings import RECORD_DIR, settings
 
 _VIEWPORT = ViewportSize(width=1920, height=1080)
 _TRUE_VALUES = {"1", "true", "yes", "on"}
 _FALSE_VALUES = {"0", "false", "no", "off"}
 _PROXY_SCHEMES = {"http", "https", "socks4", "socks5"}
+
+
+def _video_recording_options() -> dict[str, object]:
+    if not settings.RECORD_VIDEO:
+        return {}
+
+    RECORD_DIR.mkdir(parents=True, exist_ok=True)
+    return {
+        "record_video_dir": str(RECORD_DIR),
+        "record_video_size": _VIEWPORT,
+    }
 
 
 def resolve_headless_mode(value: bool | str | None = None) -> bool | str:
@@ -93,12 +105,13 @@ def _camoufox_launch_options(headless: bool | str, proxy: dict[str, str] | None)
     if proxy is None:
         firefox_user_prefs["network.proxy.type"] = 0
 
+    user_data_dir = settings.user_data_dir_for("camoufox")
     options = {
         "persistent_context": True,
-        "user_data_dir": settings.user_data_dir_for("camoufox"),
+        "user_data_dir": user_data_dir,
+        **profile_fingerprint(user_data_dir),
         "screen": screen,
-        "record_video_dir": RECORD_DIR,
-        "record_video_size": _VIEWPORT,
+        **_video_recording_options(),
         "firefox_user_prefs": firefox_user_prefs,
         "humanize": 0.2,
         "headless": headless,
@@ -116,8 +129,7 @@ def _playwright_launch_options(
         "user_data_dir": str(settings.user_data_dir_for("playwright")),
         "headless": False if headless == "virtual" else bool(headless),
         "viewport": _VIEWPORT,
-        "record_video_dir": str(RECORD_DIR),
-        "record_video_size": _VIEWPORT,
+        **_video_recording_options(),
     }
     if proxy is not None:
         options["proxy"] = proxy

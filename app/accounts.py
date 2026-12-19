@@ -2,14 +2,17 @@
 """
 Multi-account support for Epic Games freebies helper.
 
-Supports two input formats:
-  1. EPIC_ACCOUNTS: multiline env var, one "email:password" per line (optional)
-  2. EPIC_EMAIL + EPIC_PASSWORD: single-account path (default / fallback)
+Supports three input formats:
+  1. EPIC_ACCOUNTS: multiline "email:password" entries
+  2. EPIC_ACCOUNTS: JSON array with optional per-account proxy routing
+  3. EPIC_EMAIL + EPIC_PASSWORD: single-account path (default / fallback)
 """
 
 from __future__ import annotations
 
+import json
 from typing import List, Tuple
+from urllib.parse import urlsplit
 
 from loguru import logger
 from pydantic import SecretStr
@@ -78,6 +81,77 @@ def parse_multi_accounts(raw: str) -> tuple[list[tuple[str, str]], list[int]]:
     return accounts, invalid_lines
 
 
+def _is_valid_account_proxy(value: str) -> bool:
+    try:
+        parsed = urlsplit(value.strip())
+        port = parsed.port
+    except ValueError:
+        return False
+
+    return (
+        parsed.scheme.lower() in {"http", "https", "socks4", "socks5"}
+        and bool(parsed.hostname)
+        and port != 0
+        and parsed.path in {"", "/"}
+        and not parsed.query
+        and not parsed.fragment
+    )
+
+
+def parse_multi_accounts_with_proxy(
+    raw: str,
+) -> tuple[list[tuple[str, str, str | None]], list[int]]:
+    """Parse legacy email:password lines or JSON accounts with optional per-account proxies.
+
+    Legacy lines remain unchanged. JSON is an additive format:
+    [{"email": "...", "password": "...", "proxy": "socks5://..."}].
+    Invalid entries are reported by their 1-based line/item position without echoing secrets.
+    """
+    if not raw.lstrip().startswith("["):
+        accounts, invalid_lines = parse_multi_accounts(raw)
+        return [(email, password, None) for email, password in accounts], invalid_lines
+
+    try:
+        rows = json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return [], [1]
+    if not isinstance(rows, list):
+        return [], [1]
+
+    accounts: list[tuple[str, str, str | None]] = []
+    invalid_items: list[int] = []
+    for index, row in enumerate(rows, 1):
+        if not isinstance(row, dict) or set(row) - {"email", "password", "proxy"}:
+            invalid_items.append(index)
+            continue
+
+        email = row.get("email")
+        password = row.get("password")
+        proxy = row.get("proxy")
+        if not isinstance(email, str) or not isinstance(password, str):
+            invalid_items.append(index)
+            continue
+
+        email = email.strip()
+        password = password.strip()
+        if not is_valid_email(email) or not password:
+            invalid_items.append(index)
+            continue
+
+        if proxy is not None:
+            if not isinstance(proxy, str):
+                invalid_items.append(index)
+                continue
+            proxy = proxy.strip() or None
+            if proxy is not None and not _is_valid_account_proxy(proxy):
+                invalid_items.append(index)
+                continue
+
+        accounts.append((email, password, proxy))
+
+    return accounts, invalid_items
+
+
 def get_epic_accounts_raw() -> str:
     """Return stripped EPIC_ACCOUNTS content, or empty string when unset."""
     from settings import settings
@@ -91,8 +165,8 @@ def parse_accounts() -> List[Tuple[str, str]]:
     """
     Backward-compatible helper that returns only valid account tuples.
 
-    Prefer the deploy path that uses get_epic_accounts_raw() + parse_multi_accounts()
-    so partially invalid multi-account configs can fail visibly.
+    Prefer the deploy path that uses get_epic_accounts_raw() + parse_multi_accounts_with_proxy()
+    so partially invalid multi-account configs can fail visibly and proxies can be applied per account.
     """
     raw = get_epic_accounts_raw()
     if raw:
@@ -120,11 +194,18 @@ def parse_accounts() -> List[Tuple[str, str]]:
     return []
 
 
-def swap_account(email: str, password: str) -> None:
-    """Swap the active account credentials on the global settings object."""
+def swap_account(
+    email: str,
+    password: str,
+    *,
+    proxy: str | None = None,
+    default_proxy: SecretStr | None = None,
+) -> None:
+    """Swap account credentials and select its proxy, falling back to the global proxy."""
     from settings import settings
 
     settings.EPIC_EMAIL = email
     settings.EPIC_PASSWORD = SecretStr(password)
+    settings.BROWSER_PROXY = SecretStr(proxy) if proxy else default_proxy
 
     logger.info("Switched to account: {}", mask_email(email))

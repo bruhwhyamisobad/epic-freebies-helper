@@ -138,6 +138,8 @@ WXPush 与 Telegram 相互独立、可同时启用。受微信模板消息限制
 
 如果共享云 IP 导致 hCaptcha 风控明显加重，可选配置 `BROWSER_PROXY` Secret。支持 `http://用户名:密码@主机:端口`、`https://...`、`socks4://...` 和 `socks5://...`；未配置时浏览器网络路径保持不变。代理质量、可信度和费用由使用者自行负责。
 
+如需排查问题，可启用浏览器视频录制。默认关闭；在 GitHub Actions 的 `Variables` 中将 `RECORD_VIDEO` 设为 `true`，即可在定时或手动运行时启用。未设置或设为 `false` 时保持关闭。
+
 如果还想领取 Epic 移动端（Android / iOS）的本周免费游戏，在 `Variables` 里额外配置：
 
 | 配置名 | 示例值 | 说明 |
@@ -174,7 +176,7 @@ WXPush 与 Telegram 相互独立、可同时启用。受微信模板消息限制
 | `LLM_PROVIDER` | gemini |
 | `GEMINI_API_KEY` | 你的 Gemini API Key |
 | `GEMINI_BASE_URL` | 留空 |
-| `GEMINI_MODEL` | gemini-2.5-pro |
+| `GEMINI_MODEL` | gemini-3.8-flash |
 
 如果你使用 `AiHubMix` 这类 Gemini 兼容中转接口，请按下面这组填写：
 
@@ -183,7 +185,7 @@ WXPush 与 Telegram 相互独立、可同时启用。受微信模板消息限制
 | `LLM_PROVIDER` | gemini |
 | `GEMINI_API_KEY` | 你的 AiHubMix Key |
 | `GEMINI_BASE_URL` | https://aihubmix.com |
-| `GEMINI_MODEL` | gemini-2.5-pro |
+| `GEMINI_MODEL` | gemini-3.8-flash |
 
 说明：
 
@@ -194,7 +196,7 @@ WXPush 与 Telegram 相互独立、可同时启用。受微信模板消息限制
 - 使用 `Gemini 官方接口` 时，`GEMINI_BASE_URL` 应留空，让 SDK 直接走 Google 官方默认地址。
 - 使用 `AiHubMix` 或其他 Gemini 兼容中转接口时，再填写对应的 `GEMINI_BASE_URL`。
 - 对 `GLM` 路线，推荐把 `GLM_MODEL` 设为 `glm-4.6v`；`glm-4.6v-flash` 在高峰期可能报“该模型当前访问量过大，请您稍后重试”。
-- 对 `Gemini` / `AiHubMix` 路线，建议先用 `GEMINI_MODEL=gemini-2.5-pro` 作为起步配置。
+- 对 `Gemini` / `AiHubMix` 路线，建议先用 `GEMINI_MODEL=gemini-3.8-flash` 作为起步配置。
 - `CHALLENGE_CLASSIFIER_MODEL`、`IMAGE_CLASSIFIER_MODEL`、`SPATIAL_POINT_REASONER_MODEL`、`SPATIAL_PATH_REASONER_MODEL` 如果留空，会自动跟随当前 provider 的默认模型，也就是 `GLM_MODEL` 或 `GEMINI_MODEL`。
 - 如果你暂时不想细分模型，最简单的做法就是让上面 4 个覆盖项全部留空。
 - 走 `GLM` 路线时不需要额外再填 `GEMINI_API_KEY`。
@@ -203,10 +205,10 @@ WXPush 与 Telegram 相互独立、可同时启用。受微信模板消息限制
 
 | 配置名 | GLM 示例值 | Gemini / AiHubMix 示例值 |
 | --- | --- | --- |
-| `CHALLENGE_CLASSIFIER_MODEL` | 留空或 `glm-4.6v` | 留空或 `gemini-2.5-pro` |
-| `IMAGE_CLASSIFIER_MODEL` | 留空或 `glm-4.6v` | 留空或 `gemini-2.5-pro` |
-| `SPATIAL_POINT_REASONER_MODEL` | 留空或 `glm-4.6v` | 留空或 `gemini-2.5-pro` |
-| `SPATIAL_PATH_REASONER_MODEL` | 留空或 `glm-4.6v` | 留空或 `gemini-2.5-pro` |
+| `CHALLENGE_CLASSIFIER_MODEL` | 留空或 `glm-4.6v` | 留空或 `gemini-3.8-flash` |
+| `IMAGE_CLASSIFIER_MODEL` | 留空或 `glm-4.6v` | 留空或 `gemini-3.8-flash` |
+| `SPATIAL_POINT_REASONER_MODEL` | 留空或 `glm-4.6v` | 留空或 `gemini-3.8-flash` |
+| `SPATIAL_PATH_REASONER_MODEL` | 留空或 `glm-4.6v` | 留空或 `gemini-3.8-flash` |
 
 ### 多账号配置（可选）
 
@@ -430,7 +432,7 @@ environment:
   - LLM_PROVIDER=gemini
   - GEMINI_API_KEY=your_gemini_key
   - GEMINI_BASE_URL=
-  - GEMINI_MODEL=gemini-2.5-pro
+  - GEMINI_MODEL=gemini-3.8-flash
 ```
 
 AiHubMix 示例：
@@ -440,7 +442,7 @@ environment:
   - LLM_PROVIDER=gemini
   - GEMINI_API_KEY=your_key
   - GEMINI_BASE_URL=https://aihubmix.com
-  - GEMINI_MODEL=gemini-2.5-pro
+  - GEMINI_MODEL=gemini-3.8-flash
 ```
 
 ### 3. 启动

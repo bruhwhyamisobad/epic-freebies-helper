@@ -50,6 +50,26 @@ If the account uses authenticator-app 2FA, optionally configure:
 
 When this Secret is absent, the existing login behavior remains unchanged. Email codes, SMS codes, and Passkeys are not supported.
 
+### Persist browser sessions between runs
+
+Session persistence is enabled only in a **private repository**. Add the following Secret:
+
+| Secret | Description |
+| --- | --- |
+| `EPIC_SESSION_ENCRYPTION_KEY` | A separately generated 256-bit key, represented by exactly 64 hexadecimal characters |
+
+Generate it on your computer with:
+
+```sh
+python -c "import secrets; print(secrets.token_hex(32))"
+```
+
+Copy the output into GitHub Actions Secrets. Keep this key stable and independent of your Epic password and model API keys. Do not rotate it unless you are willing to discard the previously saved session.
+
+The workflow stores all configured accounts' browser profiles, including their persistent fingerprints, encrypted with AES-256-GCM in the dedicated `epic-session-state` branch. Disposable browser caches and lock files are excluded. The first run signs in and saves the profile; later runs restore it before opening the browser. If Epic invalidates a session, the normal login flow can authenticate again.
+
+The claim job has read-only repository permissions. A separate job receives write permission and stores only the already-encrypted file; it does not check out or execute the claimer code. If the Secret is absent, the claim still runs but session persistence is skipped.
+
 To receive Telegram claim summaries, optionally configure:
 
 | Secret | Description |
@@ -81,7 +101,7 @@ When `LLM_PROVIDER=gemini`, you must fill `GEMINI_API_KEY`; there is no need to 
 | `LLM_PROVIDER` | Recommended value: `gemini` |
 | `GEMINI_API_KEY` | Gemini API key |
 | `GEMINI_BASE_URL` | Leave empty to use the official default endpoint |
-| `GEMINI_MODEL` | Optional, defaults to `gemini-2.5-pro` |
+| `GEMINI_MODEL` | Optional, defaults to `gemini-3.8-flash` |
 
 If you use a Gemini-compatible relay such as AiHubMix:
 
@@ -92,7 +112,7 @@ When `LLM_PROVIDER=gemini`, you must fill `GEMINI_API_KEY`; there is no need to 
 | `LLM_PROVIDER` | Recommended value: `gemini` |
 | `GEMINI_API_KEY` | AiHubMix key |
 | `GEMINI_BASE_URL` | For example `https://aihubmix.com` |
-| `GEMINI_MODEL` | Optional, defaults to `gemini-2.5-pro` |
+| `GEMINI_MODEL` | Optional, defaults to `gemini-3.8-flash` |
 
 If you use GLM:
 
