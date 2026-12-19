@@ -45,6 +45,9 @@ jobs:
       - name: Set up Python
         run: uv python install 3.12
 
+      - name: Resolve latest compatible dependencies
+        run: uv lock --upgrade
+
       - name: Install locked project and development dependencies
         run: uv sync --locked --dev
 
@@ -88,3 +91,12 @@ jobs:
 
       - name: Run test suite
         run: uv run --locked pytest -q
+
+      - name: Upload resolved dependency lockfile
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: resolved-uv-lock-${{ github.run_id }}
+          path: uv.lock
+          retention-days: 1
+          if-no-files-found: error
