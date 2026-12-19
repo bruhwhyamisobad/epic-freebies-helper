@@ -809,7 +809,10 @@ class EpicGames:
 
     @staticmethod
     def _is_epic_login_redirect(page: Page) -> bool:
-        current = urlsplit(page.url)
+        current_url = getattr(page, "url", "")
+        if not current_url:
+            return False
+        current = urlsplit(current_url)
         return current.hostname in {
             "www.epicgames.com",
             "accounts.epicgames.com",
@@ -901,7 +904,9 @@ class EpicGames:
                 if await frames.nth(index).is_visible():
                     return True
 
-        body_text = await EpicGames._page_text(page, timeout=1500)
+        body_text = ""
+        with suppress(Exception):
+            body_text = await EpicGames._page_text(page, timeout=1500)
         return any(
             marker in body_text
             for marker in (
@@ -2956,7 +2961,12 @@ class EpicGames:
                 failed_urls.append(url)
             # ------------------------------------------------------------
 
-        if failed_urls and not self._session_recovery_attempted and not self._session_recovery_failed:
+        if (
+            failed_urls
+            and not self._session_recovery_attempted
+            and not self._session_recovery_failed
+            and self._is_epic_login_redirect(page)
+        ):
             await self._ensure_collection_session(
                 page, reason="after an unconfirmed product claim"
             )
